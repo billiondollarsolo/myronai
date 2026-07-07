@@ -24,7 +24,7 @@ type Vars = { principal: AuthPrincipal };
 export const admin = new Hono<{ Variables: Vars }>();
 
 // GET /v1/admin/domains
-admin.get("/v1/admin/domains", requireAuth(), requireHuman(), async (c) => {
+admin.get("/v1/admin/domains", requireAuth(), requireScope("domains:manage"), async (c) => {
   const p = c.get("principal")!;
   const rows = await db.select().from(schema.domains).where(eq(schema.domains.org_id, p.org_id));
   return c.json({ items: rows, total: rows.length });
@@ -112,7 +112,7 @@ admin.post("/v1/admin/domains/:id/verify-dns", requireAuth(), requireHuman(), as
 });
 
 // GET /v1/admin/domains/:id/records — the TXT records to publish
-admin.get("/v1/admin/domains/:id/records", requireAuth(), requireHuman(), async (c) => {
+admin.get("/v1/admin/domains/:id/records", requireAuth(), requireScope("domains:manage"), async (c) => {
   const p = c.get("principal")!;
   const id = c.req.param("id");
   const rows = await db

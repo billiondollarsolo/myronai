@@ -172,14 +172,6 @@ export class MyronAIClient {
       this.fetchFn(`${this.baseUrl}/v1/admin/domains/${id}/zone-file`, { headers: { authorization: `Bearer ${this.apiKey}` } }).then((r) => r.text()),
   };
 
-  keys = {
-    list: () => this.req<{ items: unknown[]; total: number }>("/v1/api_keys"),
-    create: (body: { name: string; role?: string; scopes?: string[]; inbox_ids?: string[] | null }) =>
-      this.req<{ id: string; key: string }>("/v1/api_keys", { method: "POST", body: JSON.stringify(body) }),
-    rotate: (id: string) => this.req<{ id: string; key: string }>(`/v1/api_keys/${id}/rotate`, { method: "POST" }),
-    revoke: (id: string) => this.req<{ deleted: boolean }>(`/v1/api_keys/${id}`, { method: "DELETE" }),
-  };
-
   /** Time-bucketed event counts + point-in-time usage counters. */
   metrics = {
     events: (opts: { event_types?: string[]; start?: string; end?: string; period?: number } = {}) => {

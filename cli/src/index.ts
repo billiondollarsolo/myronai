@@ -283,15 +283,8 @@ domain.command("list").action(async () => out(await client(program.opts()).domai
 domain.command("records <id>").action(async (id: string) => out(await client(program.opts()).domains.records(id)));
 domain.command("zone-file <id>").action(async (id: string) => console.log(await client(program.opts()).domains.zoneFile(id)));
 
-// ── key ──────────────────────────────────────────────────────────────────────
-const key = program.command("key").description("Manage API keys");
-key.command("list").action(async () => out(await client(program.opts()).keys.list()));
-key
-  .command("create <name>")
-  .option("--role <role>", "role preset (reader|sender|agent|admin)")
-  .action(async (name: string, opts) => out(await client(program.opts()).keys.create({ name, role: opts.role })));
-key.command("rotate <id>").action(async (id: string) => out(await client(program.opts()).keys.rotate(id)));
-key.command("revoke <id>").action(async (id: string) => out(await client(program.opts()).keys.revoke(id)));
+// (API-key management is a human-admin operation — done in the web UI, not the
+// API-key-authenticated CLI.)
 
 // ── thread ───────────────────────────────────────────────────────────────────
 const thread = program.command("thread").description("Inspect threads");
