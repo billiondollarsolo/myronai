@@ -1,0 +1,43 @@
+apiVersion: v2
+name: myronai
+description: >-
+  MyronAI — give your AI agent its own email inbox. Umbrella chart deploying the
+  API, web UI, background worker, inbound SMTP (port 25 via L4 LoadBalancer), and
+  the optional MCP server. Datastores (Postgres, Valkey/Redis, S3) default to
+  EXTERNAL managed services; in-cluster subcharts are opt-in for dev/kind.
+type: application
+
+# Chart version — bump on any chart change.
+version: 0.1.0
+
+# The MyronAI application version this chart deploys (matches root package.json).
+appVersion: "0.1.0"
+
+home: https://github.com/alphabravo/emAIlz
+sources:
+  - https://github.com/alphabravo/emAIlz
+
+keywords:
+  - email
+  - smtp
+  - ai
+  - agent
+  - inbox
+
+# Optional in-cluster datastores. EXTERNAL managed services are the default
+# (see values.yaml: externalDatabase / externalRedis / externalS3). Each subchart
+# is gated by its own `<name>.enabled` value and is off by default — enable only
+# for dev/kind. Registry pinned to Bitnami's public OCI registry.
+dependencies:
+  - name: postgresql
+    version: "16.x.x"
+    repository: oci://registry-1.docker.io/bitnamicharts
+    condition: postgresql.enabled
+  - name: valkey
+    version: "2.x.x"
+    repository: oci://registry-1.docker.io/bitnamicharts
+    condition: valkey.enabled
+  - name: minio
+    version: "17.x.x"
+    repository: oci://registry-1.docker.io/bitnamicharts
+    condition: minio.enabled

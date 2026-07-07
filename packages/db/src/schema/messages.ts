@@ -75,6 +75,12 @@ export const messages = pgTable("messages", {
   // from default list/search results.
   verdict: text("verdict", { enum: ["spam", "blocked", "unauthenticated"] }),
   auth_results: jsonb("auth_results").$type<{ spf?: string; dkim?: string; dmarc?: string }>(),
+  // Per-scanner results for why-flagged explainability (null = no meaningful hits).
+  // Only entries with a verdict or labels are stored; clean nulls are filtered out.
+  scanner_results:
+    jsonb("scanner_results").$type<
+      { scanner: string; verdict: "spam" | "virus" | null; score?: number; action?: "reject" | "flag"; labels?: string[] }[]
+    >(),
   created_at: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
 });
 
@@ -89,6 +95,10 @@ export const attachments = pgTable("attachments", {
   size: integer("size").notNull(),
   storage_key: text("storage_key").notNull(),
   cid: text("cid"),
+  // Extracted plaintext for SAFE attachment types (text/plain, application/json,
+  // text/csv, text/markdown) under a size cap; folded into message search.
+  // Binary/unknown/oversized attachments leave this null.
+  search_text: text("search_text"),
   created_at: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
 });
 

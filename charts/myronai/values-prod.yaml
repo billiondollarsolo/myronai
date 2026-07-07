@@ -1,0 +1,95 @@
+# =============================================================================
+# MyronAI — production example values
+# =============================================================================
+# Realistic prod install: external managed datastores (RDS / ElastiCache / S3),
+# a real domain with cert-manager TLS, SMTP on port 25 via an AWS NLB, and all
+# credentials sourced from an externally-managed Secret (existingSecret).
+#
+#   helm install myronai charts/myronai -f charts/myronai/values-prod.yaml
+#
+# Prereqs:
+#   - kubectl create secret generic myronai-secrets --from-env-file=prod.env
+#     (keys = the app env var NAMES: BETTER_AUTH_SECRET, DATABASE_URL, ...)
+#   - cert-manager ClusterIssuer "letsencrypt-prod" installed
+#   - MX record: mail.myron.example.com -> the SMTP LoadBalancer's address
+# =============================================================================
+
+image:
+  repository: ghcr.io/alphabravo/myronai
+  tag: "0.1.0"
+
+imagePullSecrets:
+  - name: ghcr-creds
+
+serviceAccount:
+  create: true
+  annotations:
+    # IRSA role for SES + S3 without static keys.
+    eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/myronai
+
+api:
+  replicaCount: 3
+web:
+  replicaCount: 2
+  content: image
+  image:
+    repository: ghcr.io/alphabravo/myronai-web
+    tag: "0.1.0"
+worker:
+  replicaCount: 2
+
+# ---- External datastores (bundled subcharts stay OFF) ----
+externalDatabase:
+  enabled: true
+externalRedis:
+  enabled: true
+externalS3:
+  enabled: true
+postgresql:
+  enabled: false
+valkey:
+  enabled: false
+minio:
+  enabled: false
+
+config:
+  nodeEnv: production
+  apiUrl: "https://app.myron.example.com"
+  webUrl: "https://app.myron.example.com"
+  betterAuthUrl: "https://app.myron.example.com"
+  redisUrl: "rediss://myronai.abc123.ng.0001.use1.cache.amazonaws.com:6379"
+  s3:
+    endpoint: "https://s3.us-east-1.amazonaws.com"
+    region: "us-east-1"
+    bucket: "myronai-prod-mail"
+    forcePathStyle: false
+  defaultOutboundProvider: "ses"
+  defaultDomains: "mail.myron.example.com"
+  sesRegion: "us-east-1"
+
+# ---- All secrets from an externally-managed Secret ----
+# DATABASE_URL, BETTER_AUTH_SECRET (>=32 chars), and any provider keys live here.
+secrets:
+  existingSecret: myronai-secrets
+
+# ---- Ingress with cert-manager TLS ----
+ingress:
+  enabled: true
+  className: nginx
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+  host: app.myron.example.com
+  tls:
+    enabled: true
+    secretName: myronai-tls
+
+# ---- SMTP on port 25 via AWS NLB, client IP preserved ----
+smtpService:
+  type: LoadBalancer
+  port: 25
+  externalTrafficPolicy: Local
+  target: aws
+  loadBalancerSourceRanges: []   # optionally restrict who can reach port 25
+
+migrations:
+  enabled: true

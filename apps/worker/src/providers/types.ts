@@ -32,10 +32,45 @@ export interface SendResult {
 export interface IOutboundProvider {
   readonly name: string;
   send(msg: OutboundMessage): Promise<SendResult>;
+  /**
+   * Optional capability negotiation for the fallback chain. Return false when
+   * this provider cannot send the given message (e.g. attachments, bcc, custom
+   * headers) so the chain skips it. Absent → assumed to support everything.
+   */
+  supports?(msg: OutboundMessage): boolean;
 }
 
 export class ProviderError extends Error {
   constructor(message: string, public readonly cause?: unknown) {
     super(message);
+  }
+}
+
+/** One entry in the fallback chain's attempt log. */
+export interface ProviderAttempt {
+  provider: string;
+  error: unknown;
+}
+
+/**
+ * Every provider in the chain that supported the message was tried and failed.
+ * Carries the ordered attempt log for observability.
+ */
+export class AllProvidersFailedError extends Error {
+  constructor(public readonly attempts: ProviderAttempt[]) {
+    super(
+      `all providers failed: ${attempts
+        .map((a) => `${a.provider} (${a.error instanceof Error ? a.error.message : String(a.error)})`)
+        .join("; ")}`,
+    );
+    this.name = "AllProvidersFailedError";
+  }
+}
+
+/** No provider in the chain reported it could send the message. */
+export class UnsupportedFeatureError extends Error {
+  constructor(public readonly providers: string[]) {
+    super(`no provider supports this message (tried: ${providers.join(", ")})`);
+    this.name = "UnsupportedFeatureError";
   }
 }

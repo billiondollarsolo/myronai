@@ -29,6 +29,35 @@ function client(opts: { apiKey?: string; apiUrl?: string }): MyronAIClient {
 
 const out = (data: unknown) => console.log(JSON.stringify(data, null, 2));
 
+// Shared handlers so top-level aliases and nested commands stay in sync.
+async function sendHandler(inboxId: string, opts: { to?: string[]; subject?: string; text?: string; html?: string }) {
+  if (!opts.to?.length || !opts.subject) {
+    console.error("Error: --to and --subject are required");
+    process.exit(1);
+  }
+  out(
+    await client(program.opts()).messages.send(inboxId, {
+      to: opts.to,
+      subject: opts.subject,
+      text: opts.text,
+      html: opts.html,
+    }),
+  );
+}
+
+async function codeHandler(inboxId: string, opts: { fromDomain?: string; timeout?: string; pattern?: string }) {
+  try {
+    out(await client(program.opts()).waitForCode(inboxId, {
+      fromDomain: opts.fromDomain,
+      timeoutMs: Number(opts.timeout),
+      pattern: opts.pattern,
+    }));
+  } catch (e) {
+    console.error(e instanceof Error ? e.message : String(e));
+    process.exit(1);
+  }
+}
+
 // ── whoami ─────────────────────────────────────────────────────────────────
 program
   .command("whoami")
@@ -78,20 +107,7 @@ message
   .option("--subject <subject>", "subject")
   .option("--text <body>", "plaintext body")
   .option("--html <body>", "html body")
-  .action(async (inboxId: string, opts) => {
-    if (!opts.to?.length || !opts.subject) {
-      console.error("Error: --to and --subject are required");
-      process.exit(1);
-    }
-    out(
-      await client(program.opts()).messages.send(inboxId, {
-        to: opts.to,
-        subject: opts.subject,
-        text: opts.text,
-        html: opts.html,
-      }),
-    );
-  });
+  .action(sendHandler);
 
 message
   .command("search <query>")
@@ -151,19 +167,7 @@ message
   .option("--from-domain <domain>", "only look at messages from this domain")
   .option("--timeout <ms>", "timeout in milliseconds", "120000")
   .option("--pattern <regex>", "custom regex to extract the code (default: 4-8 digit number)")
-  .action(async (inboxId: string, opts) => {
-    const c = client(program.opts());
-    try {
-      out(await c.waitForCode(inboxId, {
-        fromDomain: opts.fromDomain,
-        timeoutMs: Number(opts.timeout),
-        pattern: opts.pattern,
-      }));
-    } catch (e) {
-      console.error(e instanceof Error ? e.message : String(e));
-      process.exit(1);
-    }
-  });
+  .action(codeHandler);
 
 // ── onboard ─────────────────────────────────────────────────────────────────
 program
@@ -289,5 +293,25 @@ domain.command("zone-file <id>").action(async (id: string) => console.log(await 
 // ── thread ───────────────────────────────────────────────────────────────────
 const thread = program.command("thread").description("Inspect threads");
 thread.command("get <id>").action(async (id: string) => out(await client(program.opts()).messages.getThread(id)));
+
+// ── top-level aliases ─────────────────────────────────────────────────────────
+// Convenience shortcuts for the two most common flows. These delegate to the same
+// handlers as their nested `message` counterparts, which keep working unchanged.
+program
+  .command("send <inboxId>")
+  .description("Alias for `message send`")
+  .option("--to <emails...>", "recipient addresses")
+  .option("--subject <subject>", "subject")
+  .option("--text <body>", "plaintext body")
+  .option("--html <body>", "html body")
+  .action(sendHandler);
+
+program
+  .command("code <inboxId>")
+  .description("Alias for `message wait-for-code`")
+  .option("--from-domain <domain>", "only look at messages from this domain")
+  .option("--timeout <ms>", "timeout in milliseconds", "120000")
+  .option("--pattern <regex>", "custom regex to extract the code (default: 4-8 digit number)")
+  .action(codeHandler);
 
 program.parse();

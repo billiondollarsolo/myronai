@@ -1,0 +1,61 @@
+{{- if .Values.smtp.enabled }}
+{{- $component := "smtp" }}
+# =============================================================================
+# Public L4 SMTP Service — the ONE way inbound mail reaches this cluster.
+#
+# WHY A DEDICATED SERVICE (not the HTTP Ingress):
+#   SMTP is raw TCP on port 25. An HTTP Ingress terminates/routes HTTP(S) and
+#   cannot carry a plain SMTP conversation, so inbound mail MUST enter through a
+#   dedicated L4 (LoadBalancer/NodePort) Service that forwards raw TCP:25 to the
+#   smtp-inbound pod.
+#
+# WHY externalTrafficPolicy: Local (LOAD-BEARING, NOT OPTIONAL):
+#   The inbound verdict pipeline runs SPF and DNSBL checks against the REAL
+#   sending MTA's IP. Default (Cluster) SNAT rewrites the source IP to a node
+#   address, which would make every sender look the same and break SPF/DNSBL.
+#   `Local` preserves the client source IP so those checks see the true sender.
+# =============================================================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "myronai.componentFullname" (dict "root" . "component" $component) }}
+  labels:
+    {{- include "myronai.componentLabels" (dict "root" . "component" $component) | nindent 4 }}
+  {{- $ann := dict }}
+  {{- if eq .Values.smtpService.target "aws" }}
+  {{- $ann = .Values.smtpService.annotations.aws }}
+  {{- else if eq .Values.smtpService.target "gke" }}
+  {{- $ann = .Values.smtpService.annotations.gke }}
+  {{- else if eq .Values.smtpService.target "metallb" }}
+  {{- $ann = .Values.smtpService.annotations.metallb }}
+  {{- end }}
+  {{- $ann = merge (deepCopy .Values.smtpService.extraAnnotations) ($ann | default dict) }}
+  {{- with $ann }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.smtpService.type }}
+  # Preserve the client source IP so SPF/DNSBL see the real sending MTA.
+  externalTrafficPolicy: {{ .Values.smtpService.externalTrafficPolicy }}
+  {{- if eq .Values.smtpService.type "LoadBalancer" }}
+  {{- with .Values.smtpService.loadBalancerIP }}
+  loadBalancerIP: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.smtpService.loadBalancerSourceRanges }}
+  loadBalancerSourceRanges:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- end }}
+  selector:
+    {{- include "myronai.componentSelectorLabels" (dict "root" . "component" $component) | nindent 4 }}
+  ports:
+    # Public port 25 -> the container's named "smtp" port (config.smtpPort).
+    - name: smtp
+      port: {{ .Values.smtpService.port }}
+      targetPort: smtp
+      protocol: TCP
+      {{- if and (eq .Values.smtpService.type "NodePort") .Values.smtpService.nodePort }}
+      nodePort: {{ .Values.smtpService.nodePort }}
+      {{- end }}
+{{- end }}

@@ -75,6 +75,13 @@ metrics.get("/v1/metrics/usage", requireAuth(), requireScope("metrics:read"), as
       .where(inboxScope);
     out.storage_bytes = Number(r[0]?.s ?? 0);
   }
+  // Verdict counts (spam/blocked/unauthenticated) reuse the same pod scope.
+  for (const v of ["spam", "blocked", "unauthenticated"] as const) {
+    if (!requested.includes(`${v}_count`)) continue;
+    out[`${v}_count`] =
+      (await db.select({ c: count() }).from(schema.messages).where(and(inboxScope, eq(schema.messages.verdict, v))))[0]?.c ??
+      0;
+  }
 
   return c.json({ usage: out });
 });

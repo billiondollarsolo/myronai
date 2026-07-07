@@ -1,5 +1,7 @@
 import { env } from "@myronai/config";
-import { getQueue, QUEUES, type RedisConnectionOptions } from "@myronai/queue";
+import { getQueue, QUEUES, createRedis, type RedisConnectionOptions } from "@myronai/queue";
+import { CENTROID_INVALIDATE_CHANNEL } from "@myronai/core";
+import { invalidateCentroids } from "./lib/scanners/embedding.js";
 import { startIngestWorker } from "./workers/ingest.js";
 import { startOutboundWorker } from "./workers/outbound.js";
 import { startWebhooksWorker } from "./workers/webhooks.js";
@@ -50,10 +52,24 @@ for (const w of workers) {
   console.log(`  ✓ ${w.name} worker ready`);
 }
 
+// ── Phase 6 retraining hook: bust the in-memory centroid cache on feedback ──
+// The API publishes an org_id (raw string) on CENTROID_INVALIDATE_CHANNEL when
+// a human marks a thread spam/not-spam. We hold a dedicated subscriber
+// (createRedis → enableReadyCheck disabled, see packages/queue) and drop that
+// org's centroids so the next embedding scan retrains with the fresh signal.
+const centroidSub = createRedis();
+centroidSub.subscribe(CENTROID_INVALIDATE_CHANNEL).catch((err) => {
+  console.error("[worker] centroid-invalidate subscribe failed:", err instanceof Error ? err.message : err);
+});
+centroidSub.on("message", (_channel, org_id) => {
+  if (org_id) invalidateCentroids(org_id);
+});
+
 console.log("▲ MyronAI worker ready");
 
 const shutdown = (signal: string) => {
   console.log(`\n${signal} received, closing workers…`);
+  centroidSub.quit().catch(() => {});
   Promise.all(workers.map((w) => w.close()))
     .then(() => process.exit(0))
     .catch(() => process.exit(1));

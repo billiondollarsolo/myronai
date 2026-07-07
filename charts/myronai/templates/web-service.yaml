@@ -1,0 +1,22 @@
+{{- if .Values.web.enabled }}
+{{- $component := "web" }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "myronai.componentFullname" (dict "root" . "component" $component) }}
+  labels:
+    {{- include "myronai.componentLabels" (dict "root" . "component" $component) | nindent 4 }}
+  {{- with .Values.web.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.web.service.type }}
+  ports:
+    - name: http
+      port: {{ .Values.web.service.port }}
+      targetPort: http
+      protocol: TCP
+  selector:
+    {{- include "myronai.componentSelectorLabels" (dict "root" . "component" $component) | nindent 4 }}
+{{- end }}

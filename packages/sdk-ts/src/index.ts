@@ -279,6 +279,13 @@ export class MyronAIClient {
    * @param opts.pattern Custom regex to extract the code (default: \b(\d{4,8})\b).
    * @returns The extracted code + the source message.
    */
+  async waitForCode(inboxId: string): Promise<{ code: string; message_id: string; from: string; subject: string }>;
+  async waitForCode(inboxId: string, opts: {
+    fromDomain?: string;
+    timeoutMs?: number;
+    pollIntervalMs?: number;
+    pattern?: string;
+  }): Promise<{ code: string; message_id: string; from: string; subject: string }>;
   async waitForCode(inboxId: string, opts: {
     fromDomain?: string;
     timeoutMs?: number;

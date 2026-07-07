@@ -17,10 +17,24 @@ import {
   matchesEntry,
   entryType,
   verdictFromAuth,
+  reduceScans,
+  parseClamavReply,
   isPrivateIp,
+  classifyByCentroid,
+  cosineSimilarity,
+  averageVectors,
 } from "@myronai/core";
 import { resolveScopes, hasScope, ROLE_PRESETS } from "@myronai/contracts";
 import { generateApiKey, hashString, safeEqual } from "@myronai/config";
+// Outbound provider fallback chain unit tests (self-registering via node:test).
+import "./chain.test.js";
+// Inbound scanner unit tests (DNSBL Phase 3, LLM Phase 5) — self-registering.
+import "./dnsbl.test.js";
+import "./llm.test.js";
+// Attachment text-extraction decision (borrow #4) — self-registering.
+import "./attachment-text.test.js";
+// Cloudflare inbound adapter token auth (borrow #5) — self-registering.
+import "./inbound-auth.test.js";
 
 /**
  * Unit tests for pure-logic modules. No infrastructure required; these run
@@ -109,6 +123,83 @@ describe("inbound verdict", () => {
   });
   test("spam takes precedence", () => {
     assert.equal(verdictFromAuth({ spf: "pass" }, true), "spam");
+  });
+});
+
+describe("scanner reduce", () => {
+  test("no hits → clean", () => {
+    assert.deepEqual(reduceScans([{ verdict: null, scanner: "rspamd" }]), {
+      verdict: null,
+      action: undefined,
+      score: undefined,
+      labels: [],
+    });
+    assert.equal(reduceScans([]).verdict, null);
+  });
+  test("virus wins over spam and forces reject; labels union", () => {
+    const r = reduceScans([
+      { verdict: "spam", action: "flag", score: 9, labels: ["BAYES_SPAM"], scanner: "rspamd" },
+      { verdict: "virus", action: "reject", labels: ["Eicar-Test"], scanner: "clamav" },
+    ]);
+    assert.equal(r.verdict, "virus");
+    assert.equal(r.action, "reject");
+    assert.deepEqual(r.labels.sort(), ["BAYES_SPAM", "Eicar-Test"]);
+  });
+  test("highest-scoring spam hit wins", () => {
+    const r = reduceScans([
+      { verdict: "spam", score: 5, labels: ["A"], scanner: "x" },
+      { verdict: "spam", score: 12, labels: ["B"], scanner: "y" },
+    ]);
+    assert.equal(r.verdict, "spam");
+    assert.equal(r.score, 12);
+  });
+  test("clamd reply parsing: OK is clean, FOUND is a reject", () => {
+    assert.deepEqual(parseClamavReply("stream: OK"), { verdict: null, scanner: "clamav" });
+    const hit = parseClamavReply("stream: Eicar-Test-Signature FOUND");
+    assert.equal(hit.verdict, "virus");
+    assert.equal(hit.action, "reject");
+    assert.deepEqual(hit.labels, ["Eicar-Test-Signature"]);
+  });
+});
+
+describe("embedding centroid classifier", () => {
+  // Synthetic 3-D vectors: spam clusters near [1,0,0], ham near [0,1,0].
+  const spamCentroid = averageVectors([
+    [1, 0.1, 0],
+    [0.9, 0, 0.1],
+    [1, 0, 0],
+  ]);
+  const hamCentroid = averageVectors([
+    [0, 1, 0.1],
+    [0.1, 0.9, 0],
+    [0, 1, 0],
+  ]);
+
+  test("cosineSimilarity: aligned = 1, orthogonal = 0, zero = 0", () => {
+    assert.ok(Math.abs(cosineSimilarity([1, 0, 0], [2, 0, 0]) - 1) < 1e-9);
+    assert.equal(cosineSimilarity([1, 0, 0], [0, 1, 0]), 0);
+    assert.equal(cosineSimilarity([0, 0, 0], [1, 1, 1]), 0);
+  });
+
+  test("spam-like vector scores positive (spam-leaning)", () => {
+    const score = classifyByCentroid([1, 0.05, 0], spamCentroid, hamCentroid);
+    assert.ok(score !== null && score > 0, `expected >0, got ${score}`);
+  });
+
+  test("ham-like vector scores negative (ham-leaning)", () => {
+    const score = classifyByCentroid([0.05, 1, 0], spamCentroid, hamCentroid);
+    assert.ok(score !== null && score < 0, `expected <0, got ${score}`);
+  });
+
+  test("missing centroid → null (cold start, no signal)", () => {
+    assert.equal(classifyByCentroid([1, 0, 0], null, hamCentroid), null);
+    assert.equal(classifyByCentroid([1, 0, 0], spamCentroid, null), null);
+    assert.equal(classifyByCentroid([1, 0, 0], null, null), null);
+  });
+
+  test("averageVectors: empty → null, else elementwise mean", () => {
+    assert.equal(averageVectors([]), null);
+    assert.deepEqual(averageVectors([[2, 4], [4, 8]]), [3, 6]);
   });
 });
 

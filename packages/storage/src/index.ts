@@ -1,5 +1,5 @@
 import { mkdir, readFile, writeFile, unlink } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import {
   CreateBucketCommand,
   DeleteObjectCommand,
@@ -101,7 +101,13 @@ class LocalStore implements ObjectStore {
   private root = join(process.cwd(), "data", "storage");
 
   private path(key: string): string {
-    return join(this.root, key);
+    const p = resolve(this.root, key);
+    // Containment: the resolved path must stay under root, so a key with `..`
+    // segments can't write/read outside the storage directory.
+    if (p !== this.root && !p.startsWith(this.root + sep)) {
+      throw new Error(`storage key escapes root: ${key}`);
+    }
+    return p;
   }
 
   async put(key: string, data: Buffer | Uint8Array, _contentType?: string): Promise<void> {

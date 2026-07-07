@@ -29,6 +29,7 @@ the provider *you* choose — MyronAI is the control plane, not the mail relay.
 | Page | What's in it |
 |---|---|
 | [Quickstart](./quickstart.md) | `docker compose up`, onboard an agent, send + read a code with zero external setup |
+| [Agent guide](./agent-guide.md) | The 6-step agent path — install → onboard → send → receive → wait-for-code → search — with CLI + TS SDK + Py SDK + HTTP side-by-side |
 | [Self-hosting](./self-hosting.md) | Architecture, required env, Postgres/Valkey/S3, running the services, scaling, backups |
 | [Providers](./providers.md) | Per-provider outbound setup (log, Resend, Postmark, Mailgun, SendGrid, Brevo, SES, SMTP relay, Cloudflare) |
 | [Deliverability](./deliverability.md) | SPF/DKIM/DMARC, adding + verifying a domain, DKIM rotation, SRS/return-path, warm-up, inbox placement |
@@ -46,6 +47,7 @@ the provider *you* choose — MyronAI is the control plane, not the mail relay.
 | [Railway](./deploy/railway.md) | Managed Postgres/Redis + services, public API domain |
 | [Render](./deploy/render.md) | Web service + private services + managed Postgres/Redis |
 | [Fly.io](./deploy/fly.md) | Fly apps, Postgres/Redis, TCP service for inbound SMTP |
+| [Kubernetes (Helm)](./deploy/kubernetes.md) | The `charts/myronai` umbrella chart; external datastores, L4 LoadBalancer on port 25 for inbound SMTP |
 
 ## A note on ports
 

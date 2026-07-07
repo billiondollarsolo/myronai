@@ -8,6 +8,7 @@ import {
   Moon,
   Send,
   Settings as SettingsIcon,
+  ShieldAlert,
   Star,
   Sun,
   Trash2,
@@ -30,6 +31,7 @@ const FOLDERS = [
   { folder: "sent", label: "Sent", icon: Send },
   { folder: "drafts", label: "Drafts", icon: FileEdit },
   { folder: "starred", label: "Starred", icon: Star },
+  { folder: "spam", label: "Spam", icon: ShieldAlert },
   { folder: "trash", label: "Trash", icon: Trash2 },
 ] as const;
 

@@ -10,7 +10,8 @@
     "build": "tsc -b",
     "typecheck": "tsc --noEmit",
     "test:routing": "tsx --test --test-reporter=spec --test-timeout=60000 src/routing.ts",
-    "test:workspace": "tsx --test --test-reporter=spec --test-timeout=60000 src/workspace.ts"
+    "test:workspace": "tsx --test --test-reporter=spec --test-timeout=60000 src/workspace.ts",
+    "test:mailflow": "tsx --test --test-reporter=spec --test-timeout=60000 src/mailflow.test.ts"
   },
   "dependencies": {
     "@myronai/config": "workspace:*",

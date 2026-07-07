@@ -3,9 +3,8 @@ import { Worker, type Job } from "bullmq";
 import { getDb, schema } from "@myronai/db";
 import { getStore } from "@myronai/storage";
 import { enqueue, QUEUES, type WebhookJob, type OutboundJob } from "@myronai/queue";
-import { getProvider, resolveProviderName } from "../providers/index.js";
+import { sendWithChain } from "../providers/index.js";
 import type { OutboundMessage } from "../providers/types.js";
-import { ProviderError } from "../providers/types.js";
 import { publishEvent, makeEvent, snippet, recordUsage, recordEvent, isSuppressed, srs0Encode } from "@myronai/core";
 
 /**
@@ -42,9 +41,6 @@ export function startOutboundWorker(connection: import("@myronai/queue").RedisCo
       const domainRows = await db.select().from(schema.domains).where(eq(schema.domains.id, inbox.domain_id)).limit(1);
       const domain = domainRows[0];
       if (!domain) throw new Error(`domain for inbox ${inbox.id} not found`);
-
-      const providerName = resolveProviderName(domain.outbound_provider ?? undefined);
-      const provider = getProvider(providerName);
 
       // Load attachments
       const attachments = await db
@@ -152,14 +148,17 @@ export function startOutboundWorker(connection: import("@myronai/queue").RedisCo
       outbound.to = allowedRecipients;
 
       try {
-        const result = await provider.send(outbound);
+        // Send through the ordered provider chain (SEND_PROVIDERS), falling back
+        // to the domain/default single provider when unset. `result.provider` is
+        // the provider that actually delivered — persist it for observability.
+        const result = await sendWithChain(outbound, domain.outbound_provider ?? undefined);
 
         await db
           .update(schema.messages)
           .set({
             status: "sent",
             message_id_header: msg.message_id_header ?? result.providerMessageId,
-            headers: { ...msg.headers, "x-myronai-provider": provider.name, "x-myronai-provider-id": result.providerMessageId },
+            headers: { ...msg.headers, "x-myronai-provider": result.provider, "x-myronai-provider-id": result.providerMessageId },
           })
           .where(eq(schema.messages.id, msg.id));
 
@@ -174,7 +173,7 @@ export function startOutboundWorker(connection: import("@myronai/queue").RedisCo
           to: msg.to_addresses,
           subject: msg.subject,
           snippet: snippet(msg.text_body ?? msg.html_body ?? "", 140),
-          provider: provider.name,
+          provider: result.provider,
           provider_message_id: result.providerMessageId,
         };
         const webhookData: WebhookJob = {
@@ -214,8 +213,8 @@ export function startOutboundWorker(connection: import("@myronai/queue").RedisCo
         // Metering: count sent messages for quota
         await recordUsage(msg.org_id, "message_sent").catch(() => {});
 
-        console.log(`[outbound] sent ${msg.id} via ${provider.name} (provider id ${result.providerMessageId})`);
-        return { status: "sent", provider: provider.name };
+        console.log(`[outbound] sent ${msg.id} via ${result.provider} (provider id ${result.providerMessageId})`);
+        return { status: "sent", provider: result.provider };
       } catch (err) {
         const reason = err instanceof Error ? err.message : String(err);
         await db

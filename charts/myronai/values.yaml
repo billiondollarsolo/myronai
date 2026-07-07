@@ -1,0 +1,489 @@
+# =============================================================================
+# MyronAI — Helm values (THE CONTRACT)
+# =============================================================================
+# All template authors key off the paths defined here. Mirrors docker-compose.yml
+# (the source of truth) with k8s-shaped additions. Defaults are sane for a small
+# production install pointing at EXTERNAL managed datastores.
+#
+# Two things MUST be set before install:
+#   1) secrets.betterAuthSecret (>= 32 chars in prod)  OR  secrets.existingSecret
+#   2) externalDatabase.url / secrets.databaseUrl      (Postgres connection)
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# Global naming overrides
+# -----------------------------------------------------------------------------
+nameOverride: ""      # overrides the chart name in the fullname
+fullnameOverride: ""  # overrides the entire generated fullname
+
+# -----------------------------------------------------------------------------
+# Container images
+# -----------------------------------------------------------------------------
+# A single application image bakes all three Node apps (api/worker/smtp share the
+# same image; the entrypoint command selects the app — see each component below).
+# The web SPA is served by a stock nginx image; how the built dist gets into it is
+# controlled by web.content (see the web component).
+image:
+  repository: ghcr.io/alphabravo/myronai
+  tag: ""              # defaults to .Chart.AppVersion when empty
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []   # e.g. [{ name: ghcr-creds }]
+
+# -----------------------------------------------------------------------------
+# ServiceAccount
+# -----------------------------------------------------------------------------
+serviceAccount:
+  create: true
+  name: ""             # generated from fullname when empty
+  annotations: {}      # e.g. eks.amazonaws.com/role-arn for IRSA (SES, S3)
+  automountServiceAccountToken: false
+
+# Pod-level defaults applied to every component (each component can override).
+podAnnotations: {}
+podLabels: {}
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  fsGroup: 1000
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: false
+  capabilities:
+    drop: ["ALL"]
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# =============================================================================
+# COMPONENTS
+# =============================================================================
+# Each app is a Deployment. `image` per component is optional — when set it
+# overrides the top-level image (repository/tag/pullPolicy) for that component.
+# -----------------------------------------------------------------------------
+
+# ---- API (HTTP) — node apps/api/dist/index.js ----
+# Serves /v1 and /internal. Health: GET /health and GET /v1/health (unauth).
+# NOTE: the app listens on API_PORT (config default 9554). This chart PINS the
+# container to 8787 by setting API_PORT=8787 (see config below) to match compose.
+api:
+  enabled: true
+  replicaCount: 2
+  command: ["node", "apps/api/dist/index.js"]
+  image: {}            # {repository, tag, pullPolicy} to override top-level image
+  containerPort: 8787  # must equal config.apiPort
+  service:
+    type: ClusterIP
+    port: 80           # service port; targets containerPort
+    annotations: {}
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { memory: 512Mi }
+  livenessProbe:
+    httpGet: { path: /health, port: http }
+    initialDelaySeconds: 10
+    periodSeconds: 15
+  readinessProbe:
+    httpGet: { path: /health, port: http }
+    initialDelaySeconds: 5
+    periodSeconds: 10
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 5
+    targetCPUUtilizationPercentage: 80
+  extraEnv: []         # additional env vars appended to the common env
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  podAnnotations: {}
+
+# ---- Worker — node apps/worker/dist/index.js ----
+# No listening port. Consumes BullMQ jobs from Redis. No HTTP health endpoint,
+# so probes are process-based (defaults to none; set exec probes if desired).
+worker:
+  enabled: true
+  replicaCount: 1
+  command: ["node", "apps/worker/dist/index.js"]
+  image: {}
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { memory: 512Mi }
+  livenessProbe: {}    # no HTTP port; e.g. exec pgrep node if wanted
+  readinessProbe: {}
+  extraEnv: []
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  podAnnotations: {}
+
+# ---- SMTP inbound — node apps/smtp-inbound/dist/index.js ----
+# Accepts raw SMTP. The Deployment is here; its PUBLIC exposure is the dedicated
+# L4 Service under `smtpService` below (Ingress cannot carry port 25).
+# The app listens on SMTP_PORT (config default 9555). This chart PINS the
+# container to 25 in prod by setting SMTP_PORT=25 (see config.smtpPort).
+smtp:
+  enabled: true
+  replicaCount: 1
+  command: ["node", "apps/smtp-inbound/dist/index.js"]
+  image: {}
+  containerPort: 25    # must equal config.smtpPort
+  # Binding port 25 (<1024) as a non-root uid requires CAP_NET_BIND_SERVICE.
+  # Override the global securityContext to add it back (all other caps dropped).
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: false
+    capabilities:
+      drop: ["ALL"]
+      add: ["NET_BIND_SERVICE"]
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { memory: 512Mi }
+  livenessProbe:
+    tcpSocket: { port: smtp }
+    initialDelaySeconds: 10
+    periodSeconds: 15
+  readinessProbe:
+    tcpSocket: { port: smtp }
+    initialDelaySeconds: 5
+    periodSeconds: 10
+  # Inbound STARTTLS certs. When set, mounts a k8s TLS secret and points
+  # SMTP_TLS_CERT_PATH / SMTP_TLS_KEY_PATH at it.
+  tls:
+    enabled: false
+    existingSecret: ""   # TLS secret (tls.crt / tls.key)
+    mountPath: /etc/myronai/smtp-tls
+  extraEnv: []
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  podAnnotations: {}
+
+# ---- Web (SPA served by nginx) ----
+# The web app is NOT baked into the app image and is NOT served by the API.
+# nginx serves the built Vite dist and proxies /v1 + /internal to the API.
+# `content` decides how the dist gets into the nginx container:
+#   image      — use a prebuilt nginx image that already contains the dist
+#                (set web.image to that image). Simplest for prod CI.
+#   initContainer — an init container (the app image) copies apps/web/dist into
+#                an emptyDir shared with nginx at boot.
+web:
+  enabled: true
+  replicaCount: 2
+  content: initContainer   # "image" | "initContainer"
+  image:               # the nginx (or dist-baked) image serving the SPA
+    repository: nginx
+    tag: "alpine"
+    pullPolicy: IfNotPresent
+  containerPort: 80
+  # nginx config (proxies /v1 and /internal to the api service). Rendered into a
+  # ConfigMap. Leave empty to use the chart's bundled default derived from
+  # docker/web-nginx.conf. Placeholder ${API_UPSTREAM} is filled with the api svc.
+  nginxConfig: ""
+  service:
+    type: ClusterIP
+    port: 80
+    annotations: {}
+  resources:
+    requests: { cpu: 50m, memory: 64Mi }
+    limits: { memory: 128Mi }
+  extraEnv: []
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  podAnnotations: {}
+
+# ---- MCP server (optional, HTTP mode) — off by default ----
+mcp:
+  enabled: false
+  replicaCount: 1
+  command: ["node", "apps/mcp-server/dist/index.js"]
+  image: {}
+  containerPort: 8788
+  service:
+    type: ClusterIP
+    port: 80
+    annotations: {}
+  resources:
+    requests: { cpu: 50m, memory: 128Mi }
+    limits: { memory: 256Mi }
+  livenessProbe:
+    httpGet: { path: /health, port: http }
+    initialDelaySeconds: 10
+  readinessProbe:
+    httpGet: { path: /health, port: http }
+    initialDelaySeconds: 5
+  extraEnv: []
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  podAnnotations: {}
+
+# =============================================================================
+# SMTP PUBLIC SERVICE — the port-25 L4 exposure
+# =============================================================================
+# A dedicated Service (separate from the smtp Deployment) that exposes inbound
+# SMTP to the public internet on port 25. Ingress cannot do this; it is raw TCP.
+# externalTrafficPolicy: Local preserves the real client IP, which the verdict
+# pipeline needs for SPF/DNSBL.
+smtpService:
+  # LoadBalancer for cloud; NodePort as the bare-metal fallback if no MetalLB.
+  type: LoadBalancer
+  port: 25             # public SMTP port (25 in prod; other MTAs connect here)
+  # externalTrafficPolicy: Local keeps the client source IP (needed for SPF/DNSBL).
+  externalTrafficPolicy: Local
+  # Pin a LB IP if your provider supports it (e.g. MetalLB address pool member).
+  loadBalancerIP: ""
+  loadBalancerSourceRanges: []   # optional CIDR allowlist / firewalling
+  nodePort: ""         # only when type=NodePort (bare-metal fallback), e.g. 30025
+  # Pick ONE target below; its annotations are merged onto the Service. Set the
+  # others to false. `extraAnnotations` is always merged (escape hatch).
+  target: aws          # "aws" | "gke" | "metallb" | "none"
+  annotations:
+    # AWS EKS + NLB (L4). Preserves client IP with externalTrafficPolicy: Local.
+    aws:
+      service.beta.kubernetes.io/aws-load-balancer-type: external
+      service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: instance
+      service.beta.kubernetes.io/aws-load-balancer-scheme: internet-facing
+    # GKE / generic cloud L4 LoadBalancer.
+    gke:
+      cloud.google.com/l4-rbs: enabled
+    # Bare-metal MetalLB. Optionally pin the pool via loadBalancerIP above or:
+    metallb:
+      metallb.universe.tf/address-pool: default
+  extraAnnotations: {}
+
+# =============================================================================
+# INGRESS (HTTP) — api + web (+ mcp). SMTP is NOT here (see smtpService).
+# =============================================================================
+ingress:
+  enabled: false
+  className: ""        # e.g. nginx, traefik
+  annotations: {}      # e.g. cert-manager.io/cluster-issuer: letsencrypt-prod
+  # Single-host layout: web at "/", api at "/v1" + "/internal", mcp at "/mcp".
+  host: myronai.example.com
+  # Per-path routing to component services. Override to split hosts if desired.
+  paths:
+    web:
+      enabled: true
+      path: /
+      pathType: Prefix
+    api:
+      enabled: true
+      # api owns its API prefixes; web takes everything else.
+      path: /v1
+      pathType: Prefix
+    internal:
+      enabled: true
+      path: /internal
+      pathType: Prefix
+    mcp:
+      enabled: false   # follows mcp.enabled; set true to route /mcp
+      path: /mcp
+      pathType: Prefix
+  tls:
+    enabled: true
+    secretName: myronai-tls   # cert-manager fills this, or bring your own
+    # hosts defaults to [ingress.host] when empty
+    hosts: []
+
+# =============================================================================
+# EXTERNAL DATASTORES (DEFAULT) — bring your own managed services
+# =============================================================================
+# These hold NON-SECRET connection settings. The actual connection STRINGS live
+# in the Secret (secrets.* below) because URLs embed credentials. When a bundled
+# subchart is enabled, the chart wires the in-cluster service automatically and
+# these external values are ignored.
+
+externalDatabase:
+  # Postgres. The full DATABASE_URL is a secret — set secrets.databaseUrl (or
+  # provide it via secrets.existingSecret). This block is documentation of intent.
+  enabled: true
+
+externalRedis:
+  # Redis/Valkey. REDIS_URL is set from config.redisUrl (may embed credentials;
+  # if so, move it to the Secret via secrets.redisUrl instead).
+  enabled: true
+
+externalS3:
+  # S3-compatible object storage. Non-secret settings live in config.s3.*.
+  # Access/secret keys (if needed for non-local S3) live in secrets.s3AccessKey /
+  # secrets.s3SecretKey.
+  enabled: true
+
+# ---- Bundled subcharts (OPT-IN, dev/kind only) ----
+# Enabling any of these flips the corresponding external* off in template logic
+# and points the app at the in-cluster service. OFF by default.
+postgresql:
+  enabled: false
+  auth:
+    username: myronai
+    password: myronai
+    database: myronai
+  # image is pgvector-capable in compose (pgvector/pgvector:pg16). If you use
+  # embeddings, override the Bitnami image to a pgvector build.
+
+valkey:
+  enabled: false
+  auth:
+    enabled: false
+  architecture: standalone
+
+minio:
+  enabled: false
+  auth:
+    rootUser: minioadmin
+    rootPassword: minioadmin
+  defaultBuckets: myronai
+
+# =============================================================================
+# CONFIG — NON-SECRET environment (goes into a ConfigMap)
+# =============================================================================
+# Mirrors the app's env schema. Anything credential-bearing lives under secrets.
+config:
+  nodeEnv: production
+
+  # Ports the apps bind to. PINNED to compose values to resolve the config-default
+  # mismatch (app defaults are 9554/9555). Must match api.containerPort /
+  # smtp.containerPort.
+  apiPort: 8787
+  smtpPort: 25
+  smtpHost: "0.0.0.0"
+  smtpMaxConnections: 50
+
+  # Public URLs (used for links, CORS, OIDC callbacks). Set these to your domain.
+  apiUrl: "https://myronai.example.com"
+  webUrl: "https://myronai.example.com"
+  betterAuthUrl: "https://myronai.example.com"
+
+  # Redis/Valkey connection. If it embeds credentials, prefer secrets.redisUrl.
+  redisUrl: "redis://localhost:6379"
+
+  # S3 (non-secret settings). Endpoint/region/bucket. Keys are secrets.
+  s3:
+    endpoint: "http://localhost:9000"
+    region: "us-east-1"
+    bucket: "myronai"
+    forcePathStyle: true
+
+  # Outbound provider selection. "log" is dev-only (not production-ready).
+  # Set to one of: resend|ses|postmark|mailgun|sendgrid|brevo|smtp|cloudflare.
+  defaultOutboundProvider: "log"
+
+  # Comma-separated inbound domains this instance accepts mail for.
+  defaultDomains: "mail.example.com"
+
+  # Inbound spam/virus scanning (owned by the spam-protection plan). Empty = off.
+  # Comma-separated & ordered, e.g. "rspamd,clamav".
+  spamScanners: ""
+  rspamdUrl: ""
+  clamavHost: ""
+  clamavPort: ""
+
+  # Non-secret provider settings (secrets carry the keys).
+  sesRegion: "us-east-1"
+  mailgunDomain: ""
+  mailgunRegion: "us"          # us | eu
+
+  # Embeddings / semantic search (optional; OPENAI_API_KEY is a secret).
+  embeddingsModel: "text-embedding-3-small"
+  embeddingsBaseUrl: ""
+
+  # DKIM / SRS / bounce tuning (non-secret).
+  dkimRotationGraceDays: 14
+  srsBouncerDomain: ""
+  softBounceCooldownMinutes: 1440
+
+  # Free-form escape hatch: extra non-secret env, merged into the ConfigMap.
+  extra: {}
+
+# =============================================================================
+# SECRETS — credential-bearing env
+# =============================================================================
+# NEVER commit real secrets to values.yaml. Two modes:
+#   A) existingSecret — reference a Secret you manage (recommended for prod). The
+#      chart envFrom-references it; keys must match the app's env var NAMES.
+#   B) inline create  — set values here and the chart renders a Secret (dev/CI,
+#      or when a secret manager injects at deploy time via --set-string).
+secrets:
+  # Mode A: reference an externally-managed Secret. When set, the chart does NOT
+  # render its own Secret and the inline values below are ignored.
+  existingSecret: ""
+
+  # Mode B: inline values (only used when existingSecret is empty). Keys map to
+  # the app's env var names. Empty optional values are omitted from the Secret.
+
+  # REQUIRED — auth signing secret (>= 32 chars in prod; placeholder is rejected).
+  betterAuthSecret: ""            # BETTER_AUTH_SECRET
+
+  # REQUIRED — Postgres connection string (embeds credentials → secret).
+  databaseUrl: ""                 # DATABASE_URL
+
+  # Optional — move REDIS_URL here if it embeds credentials (else use config).
+  redisUrl: ""                    # REDIS_URL
+
+  # Optional — S3 keys (only for non-local S3: AWS/R2/MinIO).
+  s3AccessKey: ""                 # S3_ACCESS_KEY
+  s3SecretKey: ""                 # S3_SECRET_KEY
+
+  # Optional — OIDC / social login.
+  googleClientId: ""              # GOOGLE_CLIENT_ID
+  googleClientSecret: ""          # GOOGLE_CLIENT_SECRET
+  githubClientId: ""              # GITHUB_CLIENT_ID
+  githubClientSecret: ""          # GITHUB_CLIENT_SECRET
+
+  # Optional — embeddings.
+  openaiApiKey: ""                # OPENAI_API_KEY
+
+  # Optional — outbound provider credentials (set the ones matching your provider).
+  resendApiKey: ""                # RESEND_API_KEY
+  sesAccessKeyId: ""              # SES_ACCESS_KEY_ID
+  sesSecretAccessKey: ""          # SES_SECRET_ACCESS_KEY
+  postmarkApiKey: ""              # POSTMARK_API_KEY
+  mailgunApiKey: ""               # MAILGUN_API_KEY
+  sendgridApiKey: ""              # SENDGRID_API_KEY
+  brevoApiKey: ""                 # BREVO_API_KEY
+
+  # Optional — generic SMTP relay (used with defaultOutboundProvider: smtp).
+  smtpRelayHost: ""               # SMTP_RELAY_HOST   (non-secret but grouped here)
+  smtpRelayPort: ""               # SMTP_RELAY_PORT
+  smtpRelaySecure: ""             # SMTP_RELAY_SECURE (string boolean)
+  smtpRelayUser: ""               # SMTP_RELAY_USER
+  smtpRelayPass: ""               # SMTP_RELAY_PASS
+  smtpRelayFrom: ""               # SMTP_RELAY_FROM
+
+  # Optional — Cloudflare email service.
+  cloudflareEmailProxyUrl: ""     # CLOUDFLARE_EMAIL_PROXY_URL
+  cloudflareEmailProxyToken: ""   # CLOUDFLARE_EMAIL_PROXY_TOKEN
+
+  # Optional — bounce/complaint webhook auth.
+  feedbackInboundToken: ""        # FEEDBACK_INBOUND_TOKEN
+  resendWebhookSecret: ""         # RESEND_WEBHOOK_SECRET
+  sendgridWebhookVerificationKey: "" # SENDGRID_WEBHOOK_VERIFICATION_KEY
+
+  # Optional — SRS (Sender Rewriting Scheme).
+  srsSecret: ""                   # SRS_SECRET
+
+  # Free-form escape hatch: extra secret env keys (KEY: value), merged in.
+  extra: {}
+
+# =============================================================================
+# MIGRATIONS — drizzle migrate + seed, run once before app pods
+# =============================================================================
+# A pre-install/pre-upgrade Helm hook Job. Uses the app image. Command mirrors
+# compose: pnpm --filter @myronai/db migrate && pnpm --filter @myronai/db seed.
+migrations:
+  enabled: true
+  command:
+    - "sh"
+    - "-c"
+    - "pnpm --filter @myronai/db migrate && pnpm --filter @myronai/db seed"
+  image: {}            # override app image for the migration job if needed
+  backoffLimit: 3
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { memory: 512Mi }
+  # Helm hook wiring (template author uses these).
+  hookWeight: "-5"
+  restartPolicy: Never

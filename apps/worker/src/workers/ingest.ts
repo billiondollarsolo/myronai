@@ -7,6 +7,7 @@ import { enqueue, QUEUES, type WebhookJob, type OutboundJob } from "@myronai/que
 import { randomId } from "@myronai/config";
 import { resolveThread, extractCleanText, extractCleanHtml, snippet, touchThread, publishEvent, makeEvent, recordUsage, resolveInbox, expandGroup, recordEvent, parseDmarcReport, evaluateList } from "@myronai/core";
 import { classifyInbound } from "../lib/verdict.js";
+import { extractAttachmentText } from "../lib/attachment-text.js";
 import type { AddressObject } from "mailparser";
 
 /** Normalize mailparser's AddressObject | AddressObject[] into plain address strings. */
@@ -178,16 +179,60 @@ export function startIngestWorker(connection: import("@myronai/queue").RedisConn
       }).catch(() => ({ blocked: [] as string[], notAllowed: [] as string[] }));
       const isBlocked = legacyBlocked || legacyNotAllowed || listDecision.blocked.length > 0 || listDecision.notAllowed.length > 0;
 
-      // Compute the inbound verdict: blocked > spam > unauthenticated > clean.
+      // Compute the inbound verdict: blocked > virus(reject) > spam > unauthenticated > clean.
       let verdict: "spam" | "blocked" | "unauthenticated" | null = null;
       let authResults: { spf?: string; dkim?: string; dmarc?: string } | null = null;
+      let scanAction: "reject" | "flag" | undefined;
+      let scans: import("@myronai/core").ScanResult[] = [];
       if (isBlocked) {
         verdict = "blocked";
       } else {
-        const classified = await classifyInbound({ raw: Buffer.from(buf), ip: client_ip, helo, mailFrom: from })
-          .catch(() => ({ verdict: null as "spam" | "unauthenticated" | null, authResults: {} }));
+        const classified = await classifyInbound({
+          raw: Buffer.from(buf),
+          ip: client_ip,
+          helo,
+          mailFrom: from,
+          subject: parsed.subject,
+          // Plaintext only — must match the stored centroid recipe (embeddings
+          // worker embeds extracted_text/text_body, both derived from parsed.text).
+          // An HTML fallback here would embed raw markup, making the query vector
+          // incomparable to the stored centroids for HTML-only mail.
+          text: parsed.text ?? null,
+          org_id: inbox.org_id,
+        })
+          .catch(() => ({
+            verdict: null as "spam" | "unauthenticated" | null,
+            authResults: {},
+            scans: [] as import("@myronai/core").ScanResult[],
+            action: undefined as "reject" | "flag" | undefined,
+          }));
         verdict = classified.verdict;
         authResults = classified.authResults;
+        scanAction = classified.action;
+        scans = classified.scans;
+      }
+
+      // Persist only meaningful per-scanner results (a verdict or labels) for
+      // why-flagged observability; clean nulls are dropped so most mail stays null.
+      const scannerResults = scans.filter((s) => s.verdict != null || (s.labels?.length ?? 0) > 0);
+
+      // A virus (or any reject-action scanner) is dropped WITHOUT storing — never
+      // persist known-malicious mail. Emit a rejected event for visibility.
+      if (scanAction === "reject") {
+        const rejPayload = { from, to: [toAddress], subject: parsed.subject ?? "(no subject)", verdict: "virus" };
+        console.warn(`[ingest] rejected malicious mail to ${toAddress} from ${from}`);
+        const rejWebhook: WebhookJob = {
+          org_id: inbox.org_id,
+          inbox_id: inbox.id,
+          event: "message.received.rejected",
+          payload: rejPayload,
+        };
+        await enqueue(QUEUES.webhooks, rejWebhook).catch(() => {});
+        await publishEvent(
+          makeEvent("message.received.rejected" as "message.received", inbox.id, inbox.org_id, rejPayload),
+        ).catch(() => {});
+        await recordUsage(inbox.org_id, "message_received").catch(() => {});
+        return { status: "rejected" };
       }
 
       const subject = parsed.subject ?? "(no subject)";
@@ -234,6 +279,7 @@ export function startIngestWorker(connection: import("@myronai/queue").RedisConn
           references,
           verdict,
           auth_results: authResults,
+          scanner_results: scannerResults.length ? scannerResults : null,
           headers: Object.fromEntries(
             parsed.headers ? [...parsed.headers.keys()].map((k) => [k, parsed.headers?.get(k) ?? ""]) : [],
           ) as Record<string, string>,
@@ -249,20 +295,36 @@ export function startIngestWorker(connection: import("@myronai/queue").RedisConn
           .where(eq(schema.threads.id, thread_id));
       }
 
-      // Persist attachments
+      // Persist attachments. Each attachment is isolated in its own try/catch so
+      // one bad attachment never fails the whole message ingest.
       if (parsed.attachments?.length) {
         for (const att of parsed.attachments) {
-          const storageKey = `attachments/${id}/${att.filename}`;
-          await getStore().put(storageKey, att.content, att.contentType);
-          await db.insert(schema.attachments).values({
-            id: `att_${randomId().slice(0, 16)}`,
-            message_id: id,
-            filename: att.filename ?? "attachment",
-            content_type: att.contentType ?? "application/octet-stream",
-            size: att.size,
-            storage_key: storageKey,
-            cid: att.cid ?? null,
-          });
+          try {
+            // Sanitize the attacker-controlled filename before it becomes a
+            // storage path: strip any directory components so a crafted name
+            // like `../../../etc/cron.d/pwn` can't escape the storage root.
+            const safeName = (att.filename ?? "attachment").replace(/^.*[\\/]/, "").replace(/^\.+/, "") || "attachment";
+            const storageKey = `attachments/${id}/${safeName}`;
+            await getStore().put(storageKey, att.content, att.contentType);
+            // Extract searchable text from SAFE types only (text/plain, json,
+            // csv, markdown) under a size cap; binary/unknown/oversized → null.
+            const searchText = extractAttachmentText(att.contentType, att.content);
+            await db.insert(schema.attachments).values({
+              id: `att_${randomId().slice(0, 16)}`,
+              message_id: id,
+              filename: att.filename ?? "attachment",
+              content_type: att.contentType ?? "application/octet-stream",
+              size: att.size,
+              storage_key: storageKey,
+              cid: att.cid ?? null,
+              search_text: searchText,
+            });
+          } catch (e) {
+            console.error(
+              `[ingest] attachment persist failed for ${id} (${att.filename ?? "?"}):`,
+              e instanceof Error ? e.message : e,
+            );
+          }
         }
       }
 

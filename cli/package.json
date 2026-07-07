@@ -32,6 +32,7 @@
   "scripts": {
     "dev": "tsx src/index.ts",
     "build": "tsc -b",
+    "build:compile": "bun build --compile --outfile dist/myronai src/index.ts",
     "start": "node dist/index.js",
     "typecheck": "tsc --noEmit",
     "prepublishOnly": "tsc -b"

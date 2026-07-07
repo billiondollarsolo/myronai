@@ -1,5 +1,6 @@
 export * from "./types.js";
 export * from "./factory.js";
+export * from "./chain.js";
 export * from "./log.js";
 export * from "./resend.js";
 export * from "./postmark.js";

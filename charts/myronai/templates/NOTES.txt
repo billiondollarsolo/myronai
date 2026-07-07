@@ -1,0 +1,55 @@
+MyronAI {{ .Chart.AppVersion }} deployed as release "{{ .Release.Name }}" in namespace "{{ .Release.Namespace }}".
+
+The DB migrate+seed hook Job ran before the app pods; api/worker start against a ready database.
+
+Give it a moment for pods to become ready:
+
+  kubectl -n {{ .Release.Namespace }} rollout status deploy/{{ include "myronai.componentFullname" (dict "root" . "component" "api") }}
+
+1. INBOUND MAIL — point an MX record at the SMTP LoadBalancer
+{{- if eq .Values.smtpService.type "LoadBalancer" }}
+
+   Get the public address (it may take a minute to be assigned):
+
+     kubectl -n {{ .Release.Namespace }} get svc {{ include "myronai.componentFullname" (dict "root" . "component" "smtp") }} \
+       -o jsonpath='{.status.loadBalancer.ingress[0].ip}{.status.loadBalancer.ingress[0].hostname}' ; echo
+
+   Then create an MX record for each domain in config.defaultDomains ({{ .Values.config.defaultDomains }}):
+
+     {{ .Values.config.defaultDomains }}.   IN   MX   10   <that-address>.
+
+   (For AWS NLB the address is a hostname; set the MX to point at an A/CNAME you
+   control that resolves to it, since MX targets must be hostnames, not raw IPs.)
+{{- else if eq .Values.smtpService.type "NodePort" }}
+
+   smtpService.type is NodePort ({{ .Values.smtpService.nodePort }}). Point mail at a
+   node IP:{{ .Values.smtpService.nodePort }} (typically behind an external L4 that
+   forwards :25). List node IPs:
+
+     kubectl get nodes -o wide
+{{- end }}
+
+2. WEB / API
+{{- if .Values.ingress.enabled }}
+
+   Ingress is enabled for host {{ .Values.ingress.host }}:
+
+     Web:  http{{ if .Values.ingress.tls.enabled }}s{{ end }}://{{ .Values.ingress.host }}{{ .Values.ingress.paths.web.path }}
+     API:  http{{ if .Values.ingress.tls.enabled }}s{{ end }}://{{ .Values.ingress.host }}{{ .Values.ingress.paths.api.path }}
+{{- else }}
+
+   Ingress is disabled. Reach the services via port-forward:
+
+     kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "myronai.componentFullname" (dict "root" . "component" "web") }} 8080:{{ .Values.web.service.port }}
+     # web:  http://localhost:8080
+     kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "myronai.componentFullname" (dict "root" . "component" "api") }} 8787:{{ .Values.api.service.port }}
+     # api:  http://localhost:8787/health
+{{- end }}
+
+3. SECRETS
+{{- if .Values.secrets.existingSecret }}
+   Using existingSecret "{{ .Values.secrets.existingSecret }}" — the chart rendered no Secret.
+{{- else }}
+   Credentials are in Secret "{{ include "myronai.fullname" . }}-secrets" (rendered from values).
+   For production, prefer secrets.existingSecret over inline values.
+{{- end }}

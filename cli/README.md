@@ -47,6 +47,10 @@ myronai message wait-for-code <inboxId> --from-domain github.com
 myronai message attachments <messageId>
 myronai message delete <messageId>
 
+# Shortcuts (top-level aliases for the two most common flows)
+myronai send <inboxId> --to a@b.com --subject "Hi" --text "hello"   # == message send
+myronai code <inboxId> --from-domain github.com                     # == message wait-for-code
+
 # Drafts
 myronai draft list <inboxId>
 myronai draft get <id>
@@ -76,6 +80,19 @@ myronai thread get <id>
 ```
 
 Run `myronai <command> --help` for the full option list of any command.
+
+## Standalone binary (optional)
+
+The default build (`tsc -b`) produces `dist/index.js`, run via Node — that's the
+supported install path (`npm i -g @myronai/cli`). If you'd rather ship a single
+self-contained executable, and you have [Bun](https://bun.sh) installed:
+
+```bash
+pnpm build:compile   # emits dist/myronai (bundles the Bun runtime; ~large)
+./dist/myronai whoami
+```
+
+This is purely optional and does not affect the normal `build`.
 
 ## License
 

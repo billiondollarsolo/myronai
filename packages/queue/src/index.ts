@@ -1,5 +1,5 @@
 import { env } from "@myronai/config";
-import { Queue, QueueEvents } from "bullmq";
+import { Queue, QueueEvents, type JobsOptions } from "bullmq";
 import IORedis from "ioredis";
 
 /**
@@ -78,11 +78,20 @@ export interface PolicyJob {
 // don't need. Using `Queue<unknown>` keeps the API simple for callers.
 const _queues = new Map<QueueName, Queue>();
 
+// Per-queue default job options. The outbound worker relies on BullMQ retries
+// (it re-throws on failure): without `attempts` BullMQ defaults to a single try,
+// so a transient provider failure would drop the mail permanently. Retry the
+// whole send (chain pass) up to 5x with exponential backoff. Other queues keep
+// BullMQ's defaults (webhooks self-reschedules; ingest/housekeeping are idempotent).
+const _defaultJobOptions: Partial<Record<QueueName, JobsOptions>> = {
+  outbound: { attempts: 5, backoff: { type: "exponential", delay: 5_000 } },
+};
+
 /** Get (or lazily create) a named queue. */
 export function getQueue(name: QueueName): Queue {
   let q = _queues.get(name);
   if (!q) {
-    q = new Queue(name, { connection: connection() });
+    q = new Queue(name, { connection: connection(), defaultJobOptions: _defaultJobOptions[name] });
     _queues.set(name, q);
   }
   return q;

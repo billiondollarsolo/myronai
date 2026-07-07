@@ -1,0 +1,72 @@
+{{- if .Values.ingress.enabled }}
+{{- $fullName := include "myronai.fullname" . }}
+{{- $apiSvc := include "myronai.componentFullname" (dict "root" . "component" "api") }}
+{{- $webSvc := include "myronai.componentFullname" (dict "root" . "component" "web") }}
+{{- $mcpSvc := include "myronai.componentFullname" (dict "root" . "component" "mcp") }}
+{{- $paths := .Values.ingress.paths }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ $fullName }}
+  labels:
+    {{- include "myronai.labels" . | nindent 4 }}
+  {{- with .Values.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with .Values.ingress.className }}
+  ingressClassName: {{ . }}
+  {{- end }}
+  {{- if .Values.ingress.tls.enabled }}
+  tls:
+    - hosts:
+        {{- if .Values.ingress.tls.hosts }}
+        {{- toYaml .Values.ingress.tls.hosts | nindent 8 }}
+        {{- else }}
+        - {{ .Values.ingress.host | quote }}
+        {{- end }}
+      secretName: {{ .Values.ingress.tls.secretName }}
+  {{- end }}
+  rules:
+    - host: {{ .Values.ingress.host | quote }}
+      http:
+        paths:
+          {{- if and .Values.api.enabled $paths.api.enabled }}
+          - path: {{ $paths.api.path }}
+            pathType: {{ $paths.api.pathType }}
+            backend:
+              service:
+                name: {{ $apiSvc }}
+                port:
+                  number: {{ .Values.api.service.port }}
+          {{- end }}
+          {{- if and .Values.api.enabled $paths.internal.enabled }}
+          - path: {{ $paths.internal.path }}
+            pathType: {{ $paths.internal.pathType }}
+            backend:
+              service:
+                name: {{ $apiSvc }}
+                port:
+                  number: {{ .Values.api.service.port }}
+          {{- end }}
+          {{- if and .Values.mcp.enabled $paths.mcp.enabled }}
+          - path: {{ $paths.mcp.path }}
+            pathType: {{ $paths.mcp.pathType }}
+            backend:
+              service:
+                name: {{ $mcpSvc }}
+                port:
+                  number: {{ .Values.mcp.service.port }}
+          {{- end }}
+          {{- if and .Values.web.enabled $paths.web.enabled }}
+          # web owns "/" — list last so more-specific prefixes match first.
+          - path: {{ $paths.web.path }}
+            pathType: {{ $paths.web.pathType }}
+            backend:
+              service:
+                name: {{ $webSvc }}
+                port:
+                  number: {{ .Values.web.service.port }}
+          {{- end }}
+{{- end }}

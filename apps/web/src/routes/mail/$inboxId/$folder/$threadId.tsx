@@ -15,6 +15,14 @@ export const Route = createFileRoute("/mail/$inboxId/$folder/$threadId")({
   component: ThreadView,
 });
 
+interface ScannerResult {
+  scanner: string;
+  verdict: "spam" | "virus" | null;
+  score?: number;
+  action?: "reject" | "flag";
+  labels?: string[];
+}
+
 interface MessageItem {
   id: string;
   from: string;
@@ -24,6 +32,8 @@ interface MessageItem {
   html_body: string | null;
   extracted_text: string | null;
   direction: string;
+  verdict: "spam" | "blocked" | "unauthenticated" | null;
+  scanner_results: ScannerResult[] | null;
   created_at: string;
 }
 
@@ -81,7 +91,23 @@ function ThreadView() {
                 </div>
                 <span className="ml-auto text-xxs text-fg-subtle">{formatRelativeTime(m.created_at)}</span>
                 {m.direction === "outbound" && <Badge variant="accent">Sent</Badge>}
+                {m.verdict && <Badge variant="danger">{m.verdict}</Badge>}
               </div>
+              {m.verdict && m.scanner_results?.length ? (
+                <div className="mb-2 flex flex-wrap items-center gap-1 text-xxs text-fg-subtle">
+                  <span className="font-medium text-fg-muted">Why flagged:</span>
+                  {m.scanner_results.map((s, i) => (
+                    <span
+                      key={`${s.scanner}-${i}`}
+                      className="rounded border border-border bg-bg-subtle px-1.5 py-0.5"
+                    >
+                      {s.scanner}
+                      {s.labels?.length ? ` · ${s.labels.join(", ")}` : ""}
+                      {s.score != null ? ` · ${s.score}` : ""}
+                    </span>
+                  ))}
+                </div>
+              ) : null}
               <div className="rounded-md border border-border bg-bg-subtle p-3">
                 <pre className="whitespace-pre-wrap break-words font-sans text-sm leading-relaxed text-fg-muted">
                   {(showRaw ? m.text_body : m.extracted_text) ?? m.text_body ?? "(no text body)"}

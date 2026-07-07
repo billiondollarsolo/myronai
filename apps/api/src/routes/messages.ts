@@ -10,7 +10,7 @@ import { Errors } from "../lib/errors.js";
 import { getStore } from "@myronai/storage";
 import { lookupIdempotent, recordIdempotent } from "../lib/idempotency.js";
 import { loadInbox } from "./inboxes.js";
-import { hybridSearch, embed, embeddingsEnabled } from "@myronai/core";
+import { hybridSearch, embed, embeddingsEnabled, publishCentroidInvalidation } from "@myronai/core";
 import {
   buildEmailAddress,
   extractCleanHtml,
@@ -68,6 +68,49 @@ function hasInboxAccess(p: AuthPrincipal, orgId: string, inboxId: string): boole
   return p.inbox_ids.includes(inboxId);
 }
 
+/**
+ * Phase 6 feedback ledger: when a human toggles the "spam" label on a thread,
+ * record a spam_feedback row (spam on add, ham on remove) and invalidate the
+ * worker's per-org centroid cache so retraining picks it up on the next scan.
+ *
+ * Idempotent-ish: only writes when the thread's spam-membership actually
+ * flipped between prev and next label sets, so a no-op label edit (or a repeat
+ * mark on an already-spam thread) writes nothing. The caller must already have
+ * passed the pod/inbox access check for this thread.
+ */
+async function recordSpamFeedback(
+  p: AuthPrincipal,
+  thread: { id: string; org_id: string },
+  prevLabels: string[],
+  nextLabels: string[] | undefined,
+): Promise<void> {
+  // api_key actors are still "human" feedback (a person/agent acting on the UI);
+  // the auto class is reserved for machine-generated (e.g. bounce) signals.
+  if (nextLabels === undefined) return;
+  const wasSpam = prevLabels.includes("spam");
+  const nowSpam = nextLabels.includes("spam");
+  if (wasSpam === nowSpam) return; // no membership change → no feedback
+
+  const label = nowSpam ? "spam" : "ham";
+  // Fail-open: a feedback-write error must never block or roll back the user's
+  // already-committed thread mutation (PATCH single + batch loop both call this).
+  try {
+    await db.insert(schema.spam_feedback).values({
+      id: `sfb_${randomId().slice(0, 20)}`,
+      org_id: thread.org_id,
+      message_id: null, // thread-level signal (bulk spam/unspam UI operates on threads)
+      thread_id: thread.id,
+      label,
+      source: "human",
+    });
+  } catch (e) {
+    console.error("[feedback] recordSpamFeedback insert failed:", e instanceof Error ? e.message : e);
+    return; // skip cache bust too — nothing changed
+  }
+  // Best-effort cache bust; never fail the mutation if Redis is down.
+  await publishCentroidInvalidation(thread.org_id).catch(() => {});
+}
+
 // GET /v1/inboxes/:id/messages — list threads, optionally filtered by folder
 messages.get(
   "/v1/inboxes/:id/messages",
@@ -100,6 +143,12 @@ messages.get(
           sql`EXISTS (SELECT 1 FROM ${schema.messages} m WHERE m.thread_id = ${schema.threads.id} AND m.direction = 'outbound')`,
         );
         break;
+      case "spam":
+        conds.push(
+          eq(schema.threads.trashed, false),
+          arrayOverlaps(schema.threads.labels, ["spam"]),
+        );
+        break;
       default:
         break;
     }
@@ -120,7 +169,9 @@ messages.get(
     // ── P1.3 verdict segregation: exclude spam/blocked/unauthenticated threads
     // unless the caller opts in via include_* flags. (trash is folder-based.)
     const excludedVerdicts = ["spam", "blocked", "unauthenticated"].filter(
-      (v) => c.req.query(`include_${v}`) !== "true",
+      // The spam folder explicitly shows spam-labeled threads, so don't also
+      // exclude them here (that would filter out every row).
+      (v) => c.req.query(`include_${v}`) !== "true" && !(folder === "spam" && v === "spam"),
     );
     if (excludedVerdicts.length > 0) {
       conds.push(not(arrayOverlaps(schema.threads.labels, excludedVerdicts)));
@@ -130,6 +181,10 @@ messages.get(
     // page_token = base64("<last_message_at ISO>|<id>"). Stable under concurrent
     // writes, unlike offset. When present it takes precedence over offset.
     const pageToken = c.req.query("page_token");
+    // Cursor predicate is kept OUT of `conds` so the COUNT below reflects the true
+    // collection size (folder/filter only). Folding it in would shrink `total` on
+    // every page past the first.
+    const listConds = [...conds];
     if (pageToken) {
       const decoded = Buffer.from(pageToken, "base64url").toString("utf8");
       const sep = decoded.lastIndexOf("|");
@@ -137,7 +192,7 @@ messages.get(
       const curId = decoded.slice(sep + 1);
       if (!isNaN(curTime.getTime()) && curId) {
         const curIso = curTime.toISOString();
-        conds.push(
+        listConds.push(
           ascending
             ? sql`(${schema.threads.last_message_at}, ${schema.threads.id}) > (${curIso}::timestamptz, ${curId})`
             : sql`(${schema.threads.last_message_at}, ${schema.threads.id}) < (${curIso}::timestamptz, ${curId})`,
@@ -146,11 +201,12 @@ messages.get(
     }
 
     const whereClause = and(...conds);
+    const listWhereClause = and(...listConds);
 
     const query = db
       .select()
       .from(schema.threads)
-      .where(whereClause)
+      .where(listWhereClause)
       .orderBy(
         ascending ? schema.threads.last_message_at : desc(schema.threads.last_message_at),
         ascending ? schema.threads.id : desc(schema.threads.id),
@@ -197,6 +253,8 @@ messages.patch(
       .set(threadFlagUpdates(body, nextLabels))
       .where(eq(schema.threads.id, threadId))
       .returning();
+
+    await recordSpamFeedback(p, thread, thread.labels, nextLabels);
 
     return c.json(serializeThread(updated!));
   },
@@ -248,6 +306,7 @@ messages.post(
     for (const thread of accessible) {
       const nextLabels = computeThreadLabels(thread.labels, body);
       await db.update(schema.threads).set(threadFlagUpdates(body, nextLabels)).where(eq(schema.threads.id, thread.id));
+      await recordSpamFeedback(p, thread, thread.labels, nextLabels);
       updated.push(thread.id);
     }
     return c.json({ updated, count: updated.length });
@@ -273,23 +332,75 @@ messages.get("/v1/messages/search", requireAuth(), requireScope("messages:search
     }
   }
 
+  const inboxIds = await effectiveInboxIds(p);
   const result = await hybridSearch({
     org_id: p.org_id,
-    inbox_ids: await effectiveInboxIds(p),
+    inbox_ids: inboxIds,
     query: q,
     queryEmbedding,
     limit,
     offset,
   });
 
+  // ── Fold attachment text into search ──
+  // Messages whose extracted attachment text matches the query but whose body
+  // did not are surfaced too. Uses the SAME pod-safe filters (org + effective
+  // inbox ids) as the body search. Merged de-duped by message_id, appended
+  // after body hits (which already rank by relevance). Best-effort: any error
+  // (e.g. missing search_text column pre-migration) leaves body results intact.
+  let attachmentHits: Record<string, unknown>[] = [];
+  try {
+    attachmentHits = await searchAttachmentText(q, p.org_id, inboxIds, limit, offset);
+  } catch {
+    attachmentHits = [];
+  }
+  const seen = new Set(
+    (result.items as unknown as Record<string, unknown>[]).map((it) => it.message_id as string),
+  );
+  const merged = [
+    ...(result.items as unknown as Record<string, unknown>[]),
+    ...attachmentHits.filter((it) => !seen.has(it.message_id as string)),
+  ];
+
   // Attach match highlights per hit (subject + body), AgentMail-style.
-  const items = (result.items as unknown as Record<string, unknown>[]).map((it) => ({
+  const items = merged.map((it) => ({
     ...it,
     highlights: highlightHit(q, it),
   }));
 
-  return c.json({ items, total: result.total, limit, offset, mode: result.mode });
+  return c.json({ items, total: items.length, limit, offset, mode: result.mode });
 });
+
+// Full-text search over extracted attachment text (attachments.search_text),
+// joined to the parent message. Applies the same org + inbox pod-safe filters
+// as the body search and returns the HybridSearchResult shape so results merge
+// cleanly with hybridSearch output. semantic_score is 0 (keyword-only).
+async function searchAttachmentText(
+  query: string,
+  orgId: string,
+  inboxIds: string[] | null,
+  limit: number,
+  offset: number,
+): Promise<Record<string, unknown>[]> {
+  const inboxFilter = inboxIds
+    ? sql`AND m.inbox_id = ANY(${inboxIds}::text[])`
+    : sql``;
+  const rows = await db.execute<Record<string, unknown>>(sql`
+    SELECT m.id AS message_id, m.thread_id, m.inbox_id, m.subject, m.from_address,
+           LEFT(coalesce(a.search_text, ''), 200) AS snippet,
+           ts_rank(to_tsvector('english', coalesce(a.search_text, '')), plainto_tsquery('english', ${query})) AS fts_rank,
+           0::float AS semantic_score,
+           ts_rank(to_tsvector('english', coalesce(a.search_text, '')), plainto_tsquery('english', ${query})) AS combined_score
+    FROM ${sql.identifier("attachments")} a
+    JOIN ${sql.identifier("messages")} m ON m.id = a.message_id
+    WHERE m.org_id = ${orgId} ${inboxFilter}
+      AND a.search_text IS NOT NULL
+      AND to_tsvector('english', coalesce(a.search_text, '')) @@ plainto_tsquery('english', ${query})
+    ORDER BY combined_score DESC, m.created_at DESC
+    LIMIT ${limit} OFFSET ${offset}
+  `);
+  return rows as unknown as Record<string, unknown>[];
+}
 
 // Build <mark>-wrapped snippets for the query terms found in a search hit.
 function highlightHit(query: string, hit: Record<string, unknown>): { field: string; snippet: string }[] {
@@ -875,6 +986,8 @@ export function serializeMessage(
     raw_eml_ref: m.raw_eml_ref,
     direction: m.direction,
     status: m.status,
+    verdict: m.verdict,
+    scanner_results: m.scanner_results,
     message_id_header: m.message_id_header,
     in_reply_to: m.in_reply_to,
     references: m.references,

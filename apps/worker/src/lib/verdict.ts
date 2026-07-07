@@ -1,5 +1,6 @@
 import { authenticate } from "mailauth";
-import { verdictFromAuth, type Verdict, type AuthResults } from "@myronai/core";
+import { verdictFromAuth, reduceScans, type Verdict, type AuthResults, type ScanResult } from "@myronai/core";
+import { getScanners } from "./scanners/registry.js";
 
 /**
  * Classify an inbound message's authentication + spam status.
@@ -8,20 +9,48 @@ import { verdictFromAuth, type Verdict, type AuthResults } from "@myronai/core";
  *   when neither SPF nor DKIM passes (mirrors AgentMail's failing-auth verdict).
  *   Localhost / private-IP senders are skipped (dev/test convenience) so
  *   loopback SMTP isn't flagged unless the sender domain explicitly fails.
- * - Spam via an optional Rspamd sidecar (RSPAMD_URL). No-op when unset.
+ * - Spam/virus via the configured scanner chain (SPAM_SCANNERS). None by default.
  *
  * Never throws — on any error the verdict is clean (fail-open, like a permissive
- * mail gateway). Returns the verdict plus the auth results for storage.
+ * mail gateway). Returns the verdict, the auth results, and per-scanner results.
  */
 export async function classifyInbound(opts: {
   raw: Buffer;
   ip?: string;
   helo?: string;
   mailFrom: string;
-}): Promise<{ verdict: Verdict; authResults: AuthResults }> {
+  /** Parsed subject/body + org, forwarded to scanners that need message text (e.g. embedding). */
+  subject?: string;
+  text?: string | null;
+  org_id?: string;
+}): Promise<{ verdict: Verdict; authResults: AuthResults; scans: ScanResult[]; action?: "reject" | "flag" }> {
   const authResults = await verifyAuth(opts).catch(() => ({} as AuthResults));
-  const spam = await scanSpam(opts.raw).catch(() => false);
-  return { verdict: verdictFromAuth(authResults, spam), authResults };
+  const scanners = getScanners();
+  const scans = await Promise.all(
+    scanners.map((s) =>
+      s
+        .scan({
+          raw: opts.raw,
+          from: opts.mailFrom,
+          ip: opts.ip,
+          helo: opts.helo,
+          subject: opts.subject,
+          text: opts.text,
+          org_id: opts.org_id,
+        })
+        .catch((e): ScanResult => {
+          console.error(`[scanners] ${s.name} failed:`, e instanceof Error ? e.message : e);
+          return { verdict: null, scanner: s.name };
+        }),
+    ),
+  );
+  const scan = reduceScans(scans);
+  // Spam/virus takes precedence over auth; else fall back to the auth verdict.
+  // (No virus scanner is wired yet; a virus result maps to "spam" for storage
+  // since the messages verdict enum has no "virus" value — Phase 2 adds it.)
+  const verdict: Verdict =
+    scan.verdict === "spam" || scan.verdict === "virus" ? "spam" : verdictFromAuth(authResults, false);
+  return { verdict, authResults, scans, action: scan.action };
 }
 
 async function verifyAuth(opts: { raw: Buffer; ip?: string; helo?: string; mailFrom: string }): Promise<AuthResults> {
@@ -54,19 +83,4 @@ function isLocalIp(ip: string): boolean {
     ip.startsWith("192.168.") ||
     /^172\.(1[6-9]|2\d|3[01])\./.test(ip)
   );
-}
-
-/** Optional Rspamd spam scan. Returns true if the message scores as spam. */
-async function scanSpam(raw: Buffer): Promise<boolean> {
-  const url = process.env.RSPAMD_URL;
-  if (!url) return false;
-  const res = await fetch(`${url.replace(/\/$/, "")}/checkv2`, {
-    method: "POST",
-    headers: { "content-type": "application/octet-stream" },
-    body: new Uint8Array(raw),
-    signal: AbortSignal.timeout(5000),
-  });
-  if (!res.ok) return false;
-  const body = (await res.json()) as { action?: string };
-  return body.action === "reject" || body.action === "add header" || body.action === "rewrite subject";
 }

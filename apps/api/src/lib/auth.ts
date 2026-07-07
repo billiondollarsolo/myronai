@@ -39,6 +39,12 @@ type Vars = { principal: AuthPrincipal };
  * Sets c.var.principal. Does not require auth — routes gate explicitly.
  */
 export const authMiddleware: MiddlewareHandler<{ Variables: Vars }> = async (c, next) => {
+  // The Cloudflare inbound adapter authenticates with its own shared token
+  // (CLOUDFLARE_INBOUND_TOKEN, not an API key), sent as `Authorization: Bearer
+  // <token>`. Bypass here so it isn't 401'd by resolveApiKey before the route's
+  // own checkToken runs. The route fails closed on its own.
+  if (c.req.path === "/internal/inbound/cloudflare") return next();
+
   const auth = c.req.header("authorization") ?? "";
   const cookie = c.req.header("cookie") ?? "";
 

@@ -8,3 +8,4 @@ export * from "./billing.js";
 export * from "./suppressions.js";
 export * from "./dmarc.js";
 export * from "./lists.js";
+export * from "./feedback.js";

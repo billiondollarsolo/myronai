@@ -28,15 +28,29 @@ test("inbox renders after signup", async ({ page }) => {
   await expect(emptyState.or(firstThread.first())).toBeVisible({ timeout: 20_000 });
 });
 
-test("empty inbox shows the 'Select a conversation' reader placeholder", async ({ page }) => {
+test("empty inbox shows the 'No messages' list state (single-pane)", async ({ page }) => {
   await expect(page).toHaveURL(/\/mail\/[^/]+\/inbox/, { timeout: 20_000 });
 
   const threadCount = await firstThreadLink(page).count();
-  test.skip(threadCount > 0, "Inbox has messages; placeholder only shows when empty.");
+  test.skip(threadCount > 0, "Inbox has messages; empty state only shows when empty.");
 
-  // With no thread open, the reader pane shows the empty placeholder (proving
-  // the pane region renders even without a child route).
-  await expect(page.getByText("Select a conversation")).toBeVisible();
+  // Single-pane layout: no side reader / "Select a conversation" pane anymore.
+  // The empty folder shows the list-level "No messages" state instead.
+  await expect(page.getByText("No messages")).toBeVisible();
+  await expect(page.getByText("Select a conversation")).toHaveCount(0);
+});
+
+test("thread list is full-width single-pane (no fixed 320px column)", async ({ page }) => {
+  await expect(page).toHaveURL(/\/mail\/[^/]+\/inbox/, { timeout: 20_000 });
+
+  // The list container should span (near) the full content area — not a 320px
+  // (w-80) column. Assert it is comfortably wider than the old cap.
+  const list = page.locator("ul").first();
+  const threadCount = await firstThreadLink(page).count();
+  test.skip(threadCount === 0, "Empty inbox — no list to measure. Seed via SMTP to run.");
+  const box = await list.boundingBox();
+  expect(box, "list should render").toBeTruthy();
+  expect(box!.width).toBeGreaterThan(400);
 });
 
 test("opening a thread renders the reader pane with reply controls (Outlet regression)", async ({
@@ -77,6 +91,67 @@ test("navigating directly to a thread URL renders the reader pane", async ({ pag
 
   await expect(page).toHaveURL(/\/mail\/[^/]+\/inbox\/[^/]+$/);
   await assertReaderPane(page);
+});
+
+test("opening a thread hides the list; back returns to the full-width list", async ({ page }) => {
+  await expect(page).toHaveURL(/\/mail\/[^/]+\/inbox/, { timeout: 20_000 });
+
+  const threads = firstThreadLink(page);
+  const count = await threads.count();
+  test.skip(count === 0, "No messages to open. Seed a message via SMTP (localhost:9555).");
+
+  await threads.first().click();
+  await expect(page).toHaveURL(/\/mail\/[^/]+\/inbox\/[^/]+$/, { timeout: 20_000 });
+  // Single-pane: the reader replaces the list — the list <ul> is gone.
+  await expect(page.locator("ul")).toHaveCount(0);
+  await assertReaderPane(page);
+
+  // Back returns to the full-width list.
+  await page.goBack();
+  await expect(page).toHaveURL(/\/mail\/[^/]+\/inbox$/, { timeout: 20_000 });
+  await expect(firstThreadLink(page).first()).toBeVisible();
+});
+
+test("row checkbox selects without navigating", async ({ page }) => {
+  await expect(page).toHaveURL(/\/mail\/[^/]+\/inbox/, { timeout: 20_000 });
+
+  const threads = firstThreadLink(page);
+  const count = await threads.count();
+  test.skip(count === 0, "No messages to select. Seed a message via SMTP (localhost:9555).");
+
+  const urlBefore = page.url();
+  const checkbox = page.getByRole("checkbox").nth(1); // 0 is the header select-all
+  await checkbox.check();
+
+  // Checkbox must NOT navigate to the thread route.
+  await expect(page).toHaveURL(urlBefore);
+  // Selection toolbar appears with a count.
+  await expect(page.getByText(/\d+ selected/)).toBeVisible();
+});
+
+test("selecting two rows + Archive fires ONE batch call and clears them", async ({ page }) => {
+  await expect(page).toHaveURL(/\/mail\/[^/]+\/inbox/, { timeout: 20_000 });
+
+  const threads = firstThreadLink(page);
+  const count = await threads.count();
+  test.skip(count < 2, "Need >=2 messages to test bulk archive. Seed via SMTP (localhost:9555).");
+
+  const boxes = page.getByRole("checkbox");
+  await boxes.nth(1).check();
+  await boxes.nth(2).check();
+  await expect(page.getByText("2 selected")).toBeVisible();
+
+  // Count exactly one POST to batch-update for the Archive action.
+  let batchCalls = 0;
+  page.on("request", (req) => {
+    if (req.method() === "POST" && req.url().includes("/v1/threads/batch-update")) batchCalls++;
+  });
+
+  await page.getByRole("button", { name: "Archive" }).first().click();
+
+  // Selection clears (toolbar returns to folder title) after the batch succeeds.
+  await expect(page.getByText("2 selected")).toHaveCount(0, { timeout: 20_000 });
+  expect(batchCalls, "exactly one batch-update call").toBe(1);
 });
 
 // ── helpers ──────────────────────────────────────────────────────────────────

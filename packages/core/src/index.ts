@@ -11,4 +11,6 @@ export * from "./srs.js";
 export * from "./dmarc.js";
 export * from "./lists.js";
 export * from "./verdict.js";
+export * from "./centroid.js";
+export * from "./centroid-invalidation.js";
 export * from "./ssrf.js";

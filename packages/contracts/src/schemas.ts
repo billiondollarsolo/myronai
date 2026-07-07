@@ -128,6 +128,19 @@ export const MessageSchema = z.object({
   raw_eml_ref: z.string().nullable(),
   direction: z.enum(["inbound", "outbound"]),
   status: z.enum(["received", "queued", "sent", "delivered", "bounced", "complained", "failed"]),
+  verdict: z.enum(["spam", "blocked", "unauthenticated"]).nullable().optional(),
+  scanner_results: z
+    .array(
+      z.object({
+        scanner: z.string(),
+        verdict: z.enum(["spam", "virus"]).nullable(),
+        score: z.number().optional(),
+        action: z.enum(["reject", "flag"]).optional(),
+        labels: z.array(z.string()).optional(),
+      }),
+    )
+    .nullable()
+    .optional(),
   message_id_header: z.string().nullable(),
   in_reply_to: z.string().nullable(),
   references: z.array(z.string()).default([]),

@@ -126,6 +126,29 @@ services:
     depends_on:
       - api
 
+  # Optional content spam scanning (Rspamd). Off by default; enable with:
+  #   docker compose --profile antispam up
+  # then in .env set:  SPAM_SCANNERS=rspamd  and  RSPAMD_URL=http://rspamd:11333
+  # The normal worker serves /checkv2 on 11333. GTUBE + rule-based detection work
+  # out of the box; Bayes/stats need a Redis-backed config mount (see docs).
+  # ponytail: default image; if the worker isn't reachable, mount a normal.conf
+  # binding bind_socket = "*:11333" and add it here.
+  rspamd:
+    image: rspamd/rspamd:latest
+    profiles: ["antispam"]
+    ports:
+      - "11333:11333"
+
+  # Optional virus scanning (ClamAV). Same profile as rspamd. In .env add
+  # "clamav" to SPAM_SCANNERS and set CLAMAV_HOST=clamav (port 3310). Virus hits
+  # are rejected (never stored). NOTE: first boot runs freshclam to download
+  # signatures (~minutes) before clamd is ready — the scanner fails open until then.
+  clamav:
+    image: clamav/clamav:latest
+    profiles: ["antispam"]
+    ports:
+      - "3310:3310"
+
 volumes:
   pgdata:
   valkey-data:
