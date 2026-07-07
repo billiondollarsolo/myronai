@@ -29,11 +29,13 @@ AI agents need email — to sign up for services, read verification codes, send 
 
 - **Self-hosted and open source (MIT).** Your database, your infrastructure. No per-message pricing, no lock-in.
 - **Human-in-the-loop.** A declarative policy engine can hold an agent's send, reply, or forward for a human to approve, edit, or reject — the thing agent email actually needs, and no one else ships it.
-- **Real two-way email.** An inbound SMTP receiver plus nine outbound providers (Resend, Postmark, Mailgun, SendGrid, Brevo, SES, SMTP relay, Cloudflare, or a local `log` provider). Bring your own reputation.
+- **Real two-way email.** An inbound SMTP receiver (or an optional Cloudflare Email Routing adapter — no MTA to run) plus nine outbound providers behind an automatic fallback chain. Bring your own reputation.
+- **Spam & virus protection.** A pluggable scanner pipeline — Rspamd, ClamAV, DNSBL, an embedding-based AI classifier that learns from your own mail, and an optional LLM second stage — with a human "mark as spam" feedback loop.
 - **Built for agents.** TypeScript and Python SDKs, an MCP server (stdio + HTTP) for Claude and Cursor, and a CLI — including a one-call `waitForCode()` that reads verification codes for you.
 - **Multi-tenant.** Pods give each of your customers hard-isolated inboxes, domains, and scoped API keys.
-- **A real UI.** A fast, keyboard-driven web app for humans to read mail, watch agent activity, and clear the approvals queue.
-- **Realtime and reliable.** A WebSocket stream, HMAC-signed webhooks with retries, idempotency keys, full-text and semantic search, and custom domains with SPF, DKIM, and DMARC.
+- **A Gmail-style UI.** A fast, keyboard-driven web app: full-width mail list, multi-select bulk actions, a spam folder, pagination, and the approvals queue.
+- **Deploy anywhere.** One-command Docker Compose, or a production Kubernetes Helm chart (with the port-25 SMTP LoadBalancer handled).
+- **Realtime and reliable.** A WebSocket stream, HMAC-signed webhooks with retries, idempotency keys, full-text + semantic + attachment search, and custom domains with SPF, DKIM, and DMARC.
 
 ## Quick start
 
@@ -151,13 +153,37 @@ Both give agents email. The difference is who owns it — and whether a human ca
 | MCP server | ✓ stdio + HTTP | ✓ hosted |
 | SDKs | TypeScript · Python · CLI | TypeScript · Python · CLI |
 | Verification-code extraction | ✓ built-in helper | build it yourself |
-| Inbound spam / SPF·DKIM verdicts | ✓ | ✓ |
+| Spam & virus protection | ✓ Rspamd · ClamAV · AI classifier | ✓ |
 | Custom domains + DKIM/SPF/DMARC | ✓ | ✓ |
 | Managed deliverability &amp; reputation | — bring your own provider | ✓ |
 | IMAP access | — on the roadmap | ✓ |
 | SOC 2 · EU region · dedicated IPs | — your responsibility | ✓ |
 
 Choose MyronAI to own your agent-email stack, avoid lock-in, and put a human in the loop. Choose AgentMail if you'd rather someone else run the infrastructure and own deliverability.
+
+## Roadmap
+
+**Shipped**
+
+- [x] Two-way email — inbound SMTP receiver + nine outbound providers with automatic fallback
+- [x] Human-in-the-loop approval policy engine
+- [x] Multi-tenant pods + scoped API keys
+- [x] Spam & virus protection — Rspamd, ClamAV, DNSBL, embedding AI classifier, LLM second stage, human feedback loop
+- [x] Gmail-style web UI — full-width list, multi-select bulk actions, spam folder, pagination, keyboard shortcuts
+- [x] SDKs (TypeScript · Python), CLI, MCP server (stdio + HTTP), `waitForCode`
+- [x] Webhooks + WebSocket stream, full-text + semantic + attachment search
+- [x] Custom domains (SPF/DKIM/DMARC) + DMARC aggregate report ingestion
+- [x] Deploy: Docker Compose + Kubernetes Helm chart
+- [x] Cloudflare Email Routing inbound adapter (no MTA required)
+
+**Planned**
+
+- [ ] IMAP server (`:993`, IDLE) for legacy mail clients
+- [ ] Provider-chain circuit breaker (adaptive failover)
+- [ ] AI spam-filter calibration + uncertain-band LLM gating
+- [ ] `kind` in-cluster CI smoke test for the Helm chart
+- [ ] Single-binary CLI distribution
+- [ ] Managed-deliverability recipes (dedicated IPs, warm-up)
 
 ## How it works
 
