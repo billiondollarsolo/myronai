@@ -121,7 +121,14 @@ lists.post("/v1/inboxes/:inboxId/lists/:direction/:type", requireAuth(), require
 
 lists.delete("/v1/inboxes/:inboxId/lists/:direction/:type/:id", requireAuth(), requireScope("lists:manage"), async (c) => {
   const p = c.get("principal")!;
+  const inboxId = c.req.param("inboxId");
+  const inbox = (await db.select().from(schema.inboxes).where(eq(schema.inboxes.id, inboxId)).limit(1))[0];
+  if (!inbox) throw Errors.notFound("Inbox not found");
+  await checkInboxAccess(p, inbox.org_id, inbox.id); // enforces pod
   const id = c.req.param("id");
-  await db.delete(schema.list_entries).where(and(eq(schema.list_entries.id, id), eq(schema.list_entries.org_id, p.org_id)));
+  // Scope the delete to this inbox's entries so an id from another inbox/pod can't be removed.
+  await db
+    .delete(schema.list_entries)
+    .where(and(eq(schema.list_entries.id, id), eq(schema.list_entries.org_id, p.org_id), eq(schema.list_entries.inbox_id, inboxId)));
   return c.json({ deleted: true, id });
 });

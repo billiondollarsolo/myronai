@@ -122,6 +122,12 @@ describe("pods: tenant isolation", () => {
     const orgList = await fetch(`${API_URL}/v1/lists/send/block`, { headers: authA });
     assert.equal(orgList.status, 403, "pod key cannot touch org-level lists");
 
+    // Inbox-scoped lists on a pod-B inbox are forbidden for pod-A (get/post/delete).
+    const bList = await fetch(`${API_URL}/v1/inboxes/${inboxB.id}/lists/send/block`, { headers: authA });
+    assert.equal(bList.status, 403, "pod-A cannot read pod-B inbox lists");
+    const bDel = await fetch(`${API_URL}/v1/inboxes/${inboxB.id}/lists/send/block/lst_whatever`, { method: "DELETE", headers: authA });
+    assert.equal(bDel.status, 403, "pod-A cannot delete pod-B inbox list entries");
+
     // (7) SMTP submission: a pod-A key cannot authenticate AS a pod-B inbox.
     const t = nodemailer.createTransport({
       host: SMTP_HOST, port: SMTP_PORT, secure: false,
