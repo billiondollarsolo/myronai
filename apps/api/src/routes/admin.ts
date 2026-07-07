@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { zValidator } from "@hono/zod-validator";
 import { z } from "zod";
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, or, isNull } from "drizzle-orm";
 import { db, schema } from "@myronai/db";
 import {
   generateDkimKeyPair,
@@ -26,9 +26,26 @@ export const admin = new Hono<{ Variables: Vars }>();
 // GET /v1/admin/domains
 admin.get("/v1/admin/domains", requireAuth(), requireScope("domains:manage"), async (c) => {
   const p = c.get("principal")!;
-  const rows = await db.select().from(schema.domains).where(eq(schema.domains.org_id, p.org_id));
+  // Pod isolation: a pod-scoped key sees only its pod's domains + org-level
+  // (shared) domains — never another pod's domains (which carry DKIM keys).
+  const rows = await db
+    .select()
+    .from(schema.domains)
+    .where(
+      and(
+        eq(schema.domains.org_id, p.org_id),
+        p.pod_id != null ? or(eq(schema.domains.pod_id, p.pod_id), isNull(schema.domains.pod_id)) : undefined,
+      ),
+    );
   return c.json({ items: rows, total: rows.length });
 });
+
+/** For a pod-scoped key, a domain must be in its pod or org-level (shared). */
+function assertDomainPod(p: AuthPrincipal, domainPodId: string | null) {
+  if (p.pod_id != null && domainPodId != null && domainPodId !== p.pod_id) {
+    throw Errors.notFound("Domain not found");
+  }
+}
 
 // POST /v1/admin/domains — add a domain (admin)
 admin.post(
@@ -74,6 +91,7 @@ admin.post("/v1/admin/domains/:id/verify-dns", requireAuth(), requireHuman(), as
     .limit(1);
   const domain = rows[0];
   if (!domain) throw Errors.notFound("Domain not found");
+  assertDomainPod(p, domain.pod_id);
 
   const publicKeyDns = domain.dkim_public_key ? publicKeyForDns(domain.dkim_public_key) : "";
   const result = await verifyDomainDns(domain.name, domain.dkim_selector, publicKeyDns, (domain.outbound_provider as never) ?? "log");
@@ -122,6 +140,7 @@ admin.get("/v1/admin/domains/:id/records", requireAuth(), requireScope("domains:
     .limit(1);
   const domain = rows[0];
   if (!domain) throw Errors.notFound("Domain not found");
+  assertDomainPod(p, domain.pod_id);
   const publicKeyDns = domain.dkim_public_key ? publicKeyForDns(domain.dkim_public_key) : "";
   return c.json({ records: expectedRecords(domain.name, domain.dkim_selector, publicKeyDns, (domain.outbound_provider as never) ?? "log", domain.return_path_domain) });
 });
@@ -137,6 +156,7 @@ admin.get("/v1/admin/domains/:id/zone-file", requireAuth(), requireScope("domain
     .limit(1);
   const domain = rows[0];
   if (!domain) throw Errors.notFound("Domain not found");
+  assertDomainPod(p, domain.pod_id);
   const publicKeyDns = domain.dkim_public_key ? publicKeyForDns(domain.dkim_public_key) : "";
   const rec = expectedRecords(domain.name, domain.dkim_selector, publicKeyDns, (domain.outbound_provider as never) ?? "log", domain.return_path_domain);
 
@@ -419,6 +439,7 @@ admin.post("/v1/admin/domains/:id/rotate-dkim", requireAuth(), requireRole("owne
     .limit(1);
   const domain = rows[0];
   if (!domain) throw Errors.notFound("Domain not found");
+  assertDomainPod(p, domain.pod_id);
 
   const { privateKey, publicKey } = generateDkimKeyPair();
   const newSelector = `myronai${Date.now().toString(36).slice(-4)}`; // e.g. myronaia1b2

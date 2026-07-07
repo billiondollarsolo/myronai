@@ -64,8 +64,15 @@ async function createEntry(orgId: string, inboxId: string | null, direction: str
 }
 
 // ── org-scoped ──────────────────────────────────────────────────────────────
+// Org-level lists are not pod-partitioned; a pod-scoped key must use the
+// inbox-scoped routes below (which enforce pod via checkInboxAccess).
+function assertOrgLevel(p: AuthPrincipal) {
+  if (p.pod_id != null) throw Errors.forbidden("Pod-scoped keys manage lists at the inbox scope, not org level");
+}
+
 lists.get("/v1/lists/:direction/:type", requireAuth(), requireScope("lists:manage"), async (c) => {
   const p = c.get("principal")!;
+  assertOrgLevel(p);
   const { direction, type } = parseParams(c);
   const rows = await listEntries(p.org_id, null, direction, type);
   return c.json({ items: rows, total: rows.length });
@@ -73,6 +80,7 @@ lists.get("/v1/lists/:direction/:type", requireAuth(), requireScope("lists:manag
 
 lists.post("/v1/lists/:direction/:type", requireAuth(), requireScope("lists:manage"), zValidator("json", CreateEntrySchema), async (c) => {
   const p = c.get("principal")!;
+  assertOrgLevel(p);
   const { direction, type } = parseParams(c);
   const body = c.req.valid("json");
   const row = await createEntry(p.org_id, null, direction, type, body.entry, body.reason);
@@ -81,6 +89,7 @@ lists.post("/v1/lists/:direction/:type", requireAuth(), requireScope("lists:mana
 
 lists.delete("/v1/lists/:direction/:type/:id", requireAuth(), requireScope("lists:manage"), async (c) => {
   const p = c.get("principal")!;
+  assertOrgLevel(p);
   const id = c.req.param("id");
   await db.delete(schema.list_entries).where(and(eq(schema.list_entries.id, id), eq(schema.list_entries.org_id, p.org_id)));
   return c.json({ deleted: true, id });

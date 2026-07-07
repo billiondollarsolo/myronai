@@ -64,12 +64,16 @@ const server = new SMTPServer({
       if (!key || key.revoked_at) return callback(new Error("Invalid API key"));
 
       const inboxRows = await db
-        .select({ id: schema.inboxes.id, email_address: schema.inboxes.email_address, org_id: schema.inboxes.org_id })
+        .select({ id: schema.inboxes.id, email_address: schema.inboxes.email_address, org_id: schema.inboxes.org_id, pod_id: schema.inboxes.pod_id })
         .from(schema.inboxes)
         .where(and(eq(schema.inboxes.email_address, email), eq(schema.inboxes.org_id, key.org_id)))
         .limit(1);
       const inbox = inboxRows[0];
       if (!inbox) return callback(new Error("Unknown mailbox for this key"));
+      // Pod isolation: a pod-scoped key can only submit as an inbox in its pod.
+      if (key.pod_id != null && inbox.pod_id !== key.pod_id) {
+        return callback(new Error("Key not permitted for this mailbox (different pod)"));
+      }
       // Respect per-key inbox restrictions.
       if (key.inbox_ids && key.inbox_ids.length > 0 && !key.inbox_ids.includes(inbox.id)) {
         return callback(new Error("Key not permitted for this mailbox"));

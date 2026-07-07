@@ -1,7 +1,8 @@
 import { Hono } from "hono";
 import { and, eq, gte, lte, sql, inArray, count } from "drizzle-orm";
 import { db, schema } from "@myronai/db";
-import { requireAuth, requireScope, type AuthPrincipal } from "../lib/auth.js";
+import { effectiveInboxIds, requireAuth, requireScope, type AuthPrincipal } from "../lib/auth.js";
+import { Errors } from "../lib/errors.js";
 
 type Vars = { principal: AuthPrincipal };
 export const metrics = new Hono<{ Variables: Vars }>();
@@ -10,6 +11,8 @@ export const metrics = new Hono<{ Variables: Vars }>();
 //   ?event_types=a,b  ?start=ISO  ?end=ISO  ?period=<seconds, 1..86400>
 metrics.get("/v1/metrics/events", requireAuth(), requireScope("metrics:read"), async (c) => {
   const p = c.get("principal")!;
+  // event_log is not pod-partitioned; don't leak cross-pod event counts.
+  if (p.pod_id != null) throw Errors.forbidden("Event metrics are org-level; not available to pod-scoped keys");
   const period = Math.min(Math.max(Number(c.req.query("period") ?? 3600), 1), 86_400);
   const start = c.req.query("start") ? new Date(c.req.query("start")!) : new Date(Date.now() - 7 * 86_400_000);
   const end = c.req.query("end") ? new Date(c.req.query("end")!) : new Date();
@@ -48,21 +51,28 @@ metrics.get("/v1/metrics/usage", requireAuth(), requireScope("metrics:read"), as
   ];
   const out: Record<string, number> = {};
 
+  // Pod isolation: a pod-scoped key's counts are constrained to its pod's inboxes.
+  const podIds = p.pod_id != null ? await effectiveInboxIds(p) : null;
+  const inboxScope = podIds ? inArray(schema.messages.inbox_id, podIds.length ? podIds : ["__none__"]) : eq(schema.messages.org_id, p.org_id);
+  const threadScope = podIds ? inArray(schema.threads.inbox_id, podIds.length ? podIds : ["__none__"]) : eq(schema.threads.org_id, p.org_id);
+
   if (requested.includes("message_count")) {
-    out.message_count = (await db.select({ c: count() }).from(schema.messages).where(eq(schema.messages.org_id, p.org_id)))[0]?.c ?? 0;
+    out.message_count = (await db.select({ c: count() }).from(schema.messages).where(inboxScope))[0]?.c ?? 0;
   }
   if (requested.includes("thread_count")) {
-    out.thread_count = (await db.select({ c: count() }).from(schema.threads).where(eq(schema.threads.org_id, p.org_id)))[0]?.c ?? 0;
+    out.thread_count = (await db.select({ c: count() }).from(schema.threads).where(threadScope))[0]?.c ?? 0;
   }
   if (requested.includes("inbox_count")) {
-    out.inbox_count = (await db.select({ c: count() }).from(schema.inboxes).where(eq(schema.inboxes.org_id, p.org_id)))[0]?.c ?? 0;
+    out.inbox_count = podIds
+      ? podIds.length
+      : (await db.select({ c: count() }).from(schema.inboxes).where(eq(schema.inboxes.org_id, p.org_id)))[0]?.c ?? 0;
   }
   if (requested.includes("storage_bytes")) {
     const r = await db
       .select({ s: sql<number>`COALESCE(SUM(${schema.attachments.size}), 0)` })
       .from(schema.attachments)
       .innerJoin(schema.messages, eq(schema.attachments.message_id, schema.messages.id))
-      .where(eq(schema.messages.org_id, p.org_id));
+      .where(inboxScope);
     out.storage_bytes = Number(r[0]?.s ?? 0);
   }
 

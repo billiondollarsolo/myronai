@@ -1,8 +1,9 @@
 import { test, describe, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import nodemailer from "nodemailer";
 import { MyronAIClient } from "@myronai/sdk";
-import { API_URL, setupTestContext, waitForApi, type TestContext } from "./helpers.js";
+import { API_URL, SMTP_HOST, SMTP_PORT, setupTestContext, waitForApi, type TestContext } from "./helpers.js";
 
 /**
  * Pod (multi-tenancy) isolation tests. The security guarantee: a pod-scoped API
@@ -86,5 +87,70 @@ describe("pods: tenant isolation", () => {
     // (5) Pod-scoped key cannot manage pods.
     const podMgmt = await fetch(`${API_URL}/v1/pods`, { headers: { authorization: `Bearer ${keyA}` } });
     assert.equal(podMgmt.status, 403, "pod-scoped key cannot list/manage pods");
+
+    // (6) Adversarial-pass vectors: aggregate + config endpoints don't leak cross-pod.
+    const authA = { authorization: `Bearer ${keyA}` };
+
+    // Webhooks: create one in pod A via admin key + pod_id? webhooks stamp the
+    // creator's pod, so create via keyA → pod A; via admin → org-level. A pod-A
+    // key must not see the admin's org-level webhook. Create both, then list.
+    const whAdmin = await fetch(`${API_URL}/v1/webhooks`, {
+      method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${ctx.apiKey}` },
+      body: JSON.stringify({ url: "http://127.0.0.1:1/org", events: ["message.received"] }),
+    }).then((r) => r.json()) as { id: string };
+    const whA = await fetch(`${API_URL}/v1/webhooks`, {
+      method: "POST", headers: { "content-type": "application/json", ...authA },
+      body: JSON.stringify({ url: "http://127.0.0.1:1/podA", events: ["message.received"] }),
+    }).then((r) => r.json()) as { id: string };
+    const whList = await fetch(`${API_URL}/v1/webhooks`, { headers: authA }).then((r) => r.json()) as { items: { id: string }[] };
+    const whIds = whList.items.map((w) => w.id);
+    assert.ok(whIds.includes(whA.id) && !whIds.includes(whAdmin.id), "pod-A key sees only its own webhooks");
+    // ...and cannot delete the org-level webhook.
+    const whDel = await fetch(`${API_URL}/v1/webhooks/${whAdmin.id}`, { method: "DELETE", headers: authA });
+    const stillThere = (await fetch(`${API_URL}/v1/webhooks`, { headers: { authorization: `Bearer ${ctx.apiKey}` } }).then((r) => r.json()) as { items: { id: string }[] }).items.some((w) => w.id === whAdmin.id);
+    assert.ok(stillThere, "pod-A key cannot delete an org-level webhook");
+    void whDel;
+
+    // Metrics: usage counts are pod-scoped (inbox_count == 1, only pod-A's inbox);
+    // event metrics are refused for pod keys.
+    const usage = await fetch(`${API_URL}/v1/metrics/usage?types=inbox_count`, { headers: authA }).then((r) => r.json()) as { usage: { inbox_count: number } };
+    assert.equal(usage.usage.inbox_count, 1, "pod-A usage counts only its own inbox");
+    const evMetrics = await fetch(`${API_URL}/v1/metrics/events`, { headers: authA });
+    assert.equal(evMetrics.status, 403, "pod key is refused org-level event metrics");
+
+    // Org-level lists are refused for pod keys.
+    const orgList = await fetch(`${API_URL}/v1/lists/send/block`, { headers: authA });
+    assert.equal(orgList.status, 403, "pod key cannot touch org-level lists");
+
+    // (7) SMTP submission: a pod-A key cannot authenticate AS a pod-B inbox.
+    const t = nodemailer.createTransport({
+      host: SMTP_HOST, port: SMTP_PORT, secure: false,
+      auth: { user: inboxB.email_address, pass: keyA },
+    });
+    await assert.rejects(
+      () => t.sendMail({ from: inboxB.email_address, to: "x@example.com", subject: "cross-pod submit", text: "no" }),
+      "pod-A key cannot submit as a pod-B inbox over SMTP",
+    );
+
+    // (8) WebSocket: a pod-A key cannot subscribe to a pod-B inbox channel.
+    const wsUrl = new URL(API_URL);
+    wsUrl.protocol = "ws:";
+    wsUrl.pathname = "/v1/stream";
+    wsUrl.searchParams.set("ticket", keyA);
+    const ws = new WebSocket(wsUrl.toString());
+    const wsErr = await new Promise<string>((resolve) => {
+      const timer = setTimeout(() => resolve("timeout"), 5000);
+      ws.onopen = () => ws.send(JSON.stringify({ type: "subscribe", inbox_id: inboxB.id }));
+      ws.onmessage = (e) => {
+        const m = JSON.parse(typeof e.data === "string" ? e.data : "");
+        if (m.type === "error") { clearTimeout(timer); resolve(m.message ?? "error"); }
+        if (m.type === "subscribed") { clearTimeout(timer); resolve("subscribed"); }
+      };
+    });
+    ws.close();
+    assert.match(wsErr, /different pod/i, "pod-A key is rejected subscribing to a pod-B inbox");
+
+    // Cleanup the pod-A webhook (org one belongs to admin, cleaned with ctx).
+    await fetch(`${API_URL}/v1/webhooks/${whA.id}`, { method: "DELETE", headers: authA });
   });
 });

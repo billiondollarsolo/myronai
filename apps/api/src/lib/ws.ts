@@ -2,7 +2,7 @@ import { WebSocketServer, WebSocket } from "ws";
 import type { Server } from "node:http";
 import { createHash } from "node:crypto";
 import { createRedis } from "@myronai/queue";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { db, schema } from "@myronai/db";
 import { hashString } from "@myronai/config";
 
@@ -74,6 +74,8 @@ function wireUp(ws: WebSocket, cred: { kind: "key" | "session"; value: string },
   const sub = createRedis();
   let inboxIds: string[] | null = null;
   let orgId: string | null = null;
+  // Pod (tenant) scope for pod-scoped keys: only these inboxes' events may be seen.
+  let podInboxSet: Set<string> | null = null;
   // null = all events (minus the default-excluded verdict events); otherwise an
   // explicit allow-list of event types the client subscribed to.
   let eventTypes: Set<string> | null = null;
@@ -86,9 +88,13 @@ function wireUp(ws: WebSocket, cred: { kind: "key" | "session"; value: string },
           eventTypes = new Set(msg.event_types.map(String));
         }
         if (msg.inbox_id) {
-          // Verify access before subscribing
+          // Verify access before subscribing (inbox_ids restriction + pod scope).
           if (inboxIds !== null && !inboxIds.includes(msg.inbox_id)) {
             ws.send(JSON.stringify({ type: "error", message: "not authorized for inbox" }));
+            return;
+          }
+          if (podInboxSet !== null && !podInboxSet.has(msg.inbox_id)) {
+            ws.send(JSON.stringify({ type: "error", message: "inbox belongs to a different pod" }));
             return;
           }
           await sub.subscribe(`inbox:${msg.inbox_id}`);
@@ -109,6 +115,14 @@ function wireUp(ws: WebSocket, cred: { kind: "key" | "session"; value: string },
       const k = rows[0];
       inboxIds = k?.inbox_ids ?? null;
       orgId = k?.org_id ?? null;
+      // Pod-scoped key: precompute its pod's inbox ids to filter the fan-out.
+      if (k?.pod_id && orgId) {
+        const podRows = await db
+          .select({ id: schema.inboxes.id })
+          .from(schema.inboxes)
+          .where(and(eq(schema.inboxes.org_id, orgId), eq(schema.inboxes.pod_id, k.pod_id)));
+        podInboxSet = new Set(podRows.map((r) => r.id));
+      }
     } else {
       const rows = await db
         .select()
@@ -127,11 +141,17 @@ function wireUp(ws: WebSocket, cred: { kind: "key" | "session"; value: string },
     if (ws.readyState !== WebSocket.OPEN) return;
     // Filter by event type before forwarding.
     let type: string | undefined;
+    let evtInboxId: string | undefined;
     try {
-      type = JSON.parse(payload.toString())?.type;
+      const parsed = JSON.parse(payload.toString());
+      type = parsed?.type;
+      evtInboxId = parsed?.inbox_id;
     } catch {
       // non-JSON payload — forward as-is
     }
+    // Pod isolation: a pod-scoped connection only sees events for its pod's
+    // inboxes (the org channel would otherwise leak every pod's events).
+    if (podInboxSet !== null && (!evtInboxId || !podInboxSet.has(evtInboxId))) return;
     if (type) {
       if (eventTypes) {
         if (!eventTypes.has(type)) return;

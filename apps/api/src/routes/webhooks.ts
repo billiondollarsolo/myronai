@@ -24,7 +24,7 @@ webhooks.get("/v1/webhooks", requireAuth(), requireScope("webhooks:manage"), asy
       created_at: schema.webhooks.created_at,
     })
     .from(schema.webhooks)
-    .where(eq(schema.webhooks.org_id, p.org_id))
+    .where(and(eq(schema.webhooks.org_id, p.org_id), p.pod_id != null ? eq(schema.webhooks.pod_id, p.pod_id) : undefined))
     .orderBy(desc(schema.webhooks.created_at));
   return c.json({ items: rows, total: rows.length });
 });
@@ -72,7 +72,7 @@ webhooks.delete("/v1/webhooks/:id", requireAuth(), requireScope("webhooks:manage
   const id = c.req.param("id");
   await db
     .delete(schema.webhooks)
-    .where(and(eq(schema.webhooks.id, id), eq(schema.webhooks.org_id, p.org_id)));
+    .where(and(eq(schema.webhooks.id, id), eq(schema.webhooks.org_id, p.org_id), p.pod_id != null ? eq(schema.webhooks.pod_id, p.pod_id) : undefined));
   return c.json({ deleted: true, id });
 });
 
@@ -94,7 +94,7 @@ webhooks.patch(
         ...(body.inbox_ids !== undefined ? { inbox_ids: body.inbox_ids } : {}),
         ...(body.status !== undefined ? { status: body.status } : {}),
       })
-      .where(and(eq(schema.webhooks.id, id), eq(schema.webhooks.org_id, p.org_id)))
+      .where(and(eq(schema.webhooks.id, id), eq(schema.webhooks.org_id, p.org_id), p.pod_id != null ? eq(schema.webhooks.pod_id, p.pod_id) : undefined))
       .returning();
     if (!updated) throw Errors.notFound("Webhook not found");
     return c.json(updated);
@@ -107,7 +107,7 @@ webhooks.post("/v1/webhooks/:id/deliveries/:deliveryId/redeliver", requireAuth()
   const id = c.req.param("id");
   const deliveryId = c.req.param("deliveryId");
   const wh = (await db.select().from(schema.webhooks).where(eq(schema.webhooks.id, id)).limit(1))[0];
-  if (!wh || wh.org_id !== p.org_id) throw Errors.notFound("Webhook not found");
+  if (!wh || wh.org_id !== p.org_id || (p.pod_id != null && wh.pod_id !== p.pod_id)) throw Errors.notFound("Webhook not found");
   const delivery = (
     await db
       .select()
@@ -131,7 +131,7 @@ webhooks.get("/v1/webhooks/:id/deliveries", requireAuth(), requireScope("webhook
   const p = c.get("principal")!;
   const id = c.req.param("id");
   const wh = (await db.select().from(schema.webhooks).where(eq(schema.webhooks.id, id)).limit(1))[0];
-  if (!wh || wh.org_id !== p.org_id) throw Errors.notFound("Webhook not found");
+  if (!wh || wh.org_id !== p.org_id || (p.pod_id != null && wh.pod_id !== p.pod_id)) throw Errors.notFound("Webhook not found");
   const rows = await db
     .select()
     .from(schema.webhook_deliveries)
