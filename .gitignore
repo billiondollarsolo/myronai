@@ -24,3 +24,5 @@ apps/web/playwright-report/
 apps/web/.playwright/
 
 /mails
+# Helm subchart deps are fetched via `helm dependency build` (pinned in Chart.lock)
+charts/*/charts/*.tgz
