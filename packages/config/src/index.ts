@@ -28,6 +28,8 @@ const schema = z.object({
   S3_FORCE_PATH_STYLE: z.coerce.boolean().default(true),
 
   BETTER_AUTH_SECRET: z.string().min(16, "BETTER_AUTH_SECRET must be set (>=16 chars)"),
+  // Additional production hardening is enforced post-parse in env(): the known
+  // placeholder is rejected and the minimum length is raised to 32 chars.
   BETTER_AUTH_URL: z.string().url().default("http://localhost:8787"),
 
   GOOGLE_CLIENT_ID: z.string().optional(),
@@ -73,7 +75,49 @@ const schema = z.object({
 
 export type Env = z.infer<typeof schema>;
 
+/** The default placeholder shipped in .env.example — never safe to run with. */
+const PLACEHOLDER_AUTH_SECRET = "change-me-to-a-long-random-string";
+/** Production floor for BETTER_AUTH_SECRET length (bytes of entropy, roughly). */
+const MIN_PROD_AUTH_SECRET_LENGTH = 32;
+
 let _env: Env | null = null;
+let _warnedWeakSecret = false;
+
+/**
+ * Enforce that BETTER_AUTH_SECRET is a real secret. In production a weak secret
+ * (missing, placeholder, or too short) is fatal — the process refuses to start.
+ * In development/test we stay permissive but warn once so the message is not lost
+ * in noise.
+ */
+function assertAuthSecret(env: Env): void {
+  const secret = env.BETTER_AUTH_SECRET;
+  const isPlaceholder = secret === PLACEHOLDER_AUTH_SECRET;
+  const isTooShort = secret.length < MIN_PROD_AUTH_SECRET_LENGTH;
+  if (!isPlaceholder && !isTooShort) return;
+
+  if (env.NODE_ENV === "production") {
+    const reason = isPlaceholder
+      ? "it is still set to the default placeholder"
+      : `it must be at least ${MIN_PROD_AUTH_SECRET_LENGTH} characters (got ${secret.length})`;
+    throw new Error(
+      `Invalid environment configuration:\n` +
+        `  BETTER_AUTH_SECRET: ${reason}.\n` +
+        `  Generate a strong secret and set it before starting in production:\n` +
+        `    openssl rand -base64 48`,
+    );
+  }
+
+  if (!_warnedWeakSecret) {
+    _warnedWeakSecret = true;
+    const reason = isPlaceholder
+      ? "the default placeholder"
+      : `only ${secret.length} chars (< ${MIN_PROD_AUTH_SECRET_LENGTH})`;
+    console.warn(
+      `[config] BETTER_AUTH_SECRET is ${reason}. This is fine for local dev but ` +
+        `WILL refuse to start in production. Generate one with: openssl rand -base64 48`,
+    );
+  }
+}
 
 /** Parsed & validated environment. Throws on missing required vars. */
 export function env(): Env {
@@ -85,6 +129,7 @@ export function env(): Env {
       .join("\n");
     throw new Error(`Invalid environment configuration:\n${errors}`);
   }
+  assertAuthSecret(parsed.data);
   _env = parsed.data;
   return _env;
 }

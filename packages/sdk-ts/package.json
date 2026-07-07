@@ -1,22 +1,58 @@
 {
   "name": "@myronai/sdk",
   "version": "0.1.0",
+  "description": "Typed, dependency-free TypeScript SDK for MyronAI — agent-native email (an open-source AgentMail alternative). Create inboxes, send/receive email, and wait for verification codes.",
+  "license": "MIT",
   "type": "module",
   "main": "./src/index.ts",
+  "module": "./src/index.ts",
   "types": "./src/index.ts",
   "exports": {
     ".": "./src/index.ts"
   },
-  "scripts": {
-    "build": "tsc -b",
-    "typecheck": "tsc --noEmit"
+  "files": [
+    "dist"
+  ],
+  "keywords": [
+    "email",
+    "agent",
+    "ai",
+    "agentmail",
+    "sdk"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/billiondollarsolo/myronai.git",
+    "directory": "packages/sdk-ts"
   },
-  "dependencies": {
-    "@myronai/contracts": "workspace:*"
+  "homepage": "https://github.com/billiondollarsolo/myronai/tree/main/packages/sdk-ts#readme",
+  "bugs": {
+    "url": "https://github.com/billiondollarsolo/myronai/issues"
+  },
+  "publishConfig": {
+    "access": "public",
+    "main": "./dist/index.js",
+    "module": "./dist/index.js",
+    "types": "./dist/index.d.ts",
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "import": "./dist/index.js"
+      }
+    }
+  },
+  "scripts": {
+    "dev": "tsc -b --watch",
+    "build": "tsc -b",
+    "typecheck": "tsc --noEmit",
+    "bundle-types": "dts-bundle-generator --no-check --export-referenced-types=false -o dist/index.d.ts src/index.ts",
+    "prepublishOnly": "tsc -b && pnpm run bundle-types"
   },
   "devDependencies": {
+    "@myronai/contracts": "workspace:*",
+    "@myronai/config": "workspace:*",
     "@types/node": "^22.10.2",
-    "typescript": "^5.7.2",
-    "@myronai/config": "workspace:*"
+    "dts-bundle-generator": "^9.5.1",
+    "typescript": "^5.7.2"
   }
 }

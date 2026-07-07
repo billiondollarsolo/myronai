@@ -1,0 +1,8 @@
+# Only the built `dist/` output (plus README + package.json) ships. Source and
+# build metadata stay local.
+src
+tsconfig.json
+tsconfig.tsbuildinfo
+*.tsbuildinfo
+*.map
+node_modules

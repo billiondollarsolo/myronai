@@ -6,9 +6,23 @@ on:
   pull_request:
     branches: [main]
 
+# Cancel superseded runs on the same ref to save CI minutes.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  build:
+  # ── Static checks + unit tests. No external services required. ──────────────
+  check:
+    name: typecheck / build / unit
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # The config package (@myronai/config) validates env at import time; the
+      # typecheck/build steps import it, so provide harmless placeholders.
+      DATABASE_URL: postgres://placeholder
+      REDIS_URL: redis://placeholder
+      BETTER_AUTH_SECRET: ci-placeholder-secret-32chars-min
     steps:
       - uses: actions/checkout@v4
 
@@ -26,17 +40,207 @@ jobs:
 
       - name: Typecheck
         run: pnpm typecheck
-        env:
-          DATABASE_URL: postgres://placeholder
-          REDIS_URL: redis://placeholder
-          BETTER_AUTH_SECRET: ci-placeholder-secret-32chars-min
-
-      - name: Lint
-        run: pnpm lint || true
 
       - name: Build
         run: pnpm build
+
+      - name: Unit tests
+        run: pnpm test:unit
+
+  # ── Full-stack integration: real Postgres + Valkey + RustFS + Mailpit, with
+  #    the api / worker / smtp-inbound processes running against them, then the
+  #    integration + parity + routing + workspace + srs + dmarc suites. ────────
+  integration:
+    name: integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
         env:
-          DATABASE_URL: postgres://placeholder
-          REDIS_URL: redis://placeholder
-          BETTER_AUTH_SECRET: ci-placeholder-secret-32chars-min
+          POSTGRES_USER: myronai
+          POSTGRES_PASSWORD: myronai
+          POSTGRES_DB: myronai
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U myronai"
+          --health-interval 3s
+          --health-timeout 3s
+          --health-retries 20
+
+      valkey:
+        image: valkey/valkey:8-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "valkey-cli ping | grep -q PONG"
+          --health-interval 3s
+          --health-timeout 3s
+          --health-retries 20
+
+    env:
+      # ── Datastores (service containers are reachable on localhost) ──────────
+      DATABASE_URL: postgres://myronai:myronai@localhost:5432/myronai
+      REDIS_URL: redis://localhost:6379
+
+      # ── Auth / app config ──────────────────────────────────────────────────
+      BETTER_AUTH_SECRET: ci-integration-secret-32chars-minimum
+      NODE_ENV: test
+      DEFAULT_ORG_ID: org_default
+      DEFAULT_DOMAINS: mail.example.com
+      DEFAULT_OUTBOUND_PROVIDER: log
+
+      # ── Service ports the test suite talks to (see tests/src/helpers.ts) ────
+      API_PORT: 9554
+      API_URL: http://localhost:9554
+      WEB_URL: http://localhost:9556
+      SMTP_HOST: 0.0.0.0
+      SMTP_PORT: 9555
+
+      # ── Object storage: RustFS (S3-compatible), started as a docker step ────
+      S3_ENDPOINT: http://localhost:9557
+      S3_REGION: us-east-1
+      S3_BUCKET: myronai
+      S3_ACCESS_KEY: minioadmin
+      S3_SECRET_KEY: minioadmin
+      S3_FORCE_PATH_STYLE: "true"
+
+      # ── Outbound SMTP relay target → Mailpit (used by SRS/parity paths) ─────
+      SMTP_RELAY_HOST: localhost
+      SMTP_RELAY_PORT: 9552
+
+      # ── SRS rewriting (exercised by srs-integration.test.ts) ───────────────
+      SRS_SECRET: ci-srs-secret
+      SRS_BOUNCER_DOMAIN: bounces.mail.example.com
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Build
+        run: pnpm build
+
+      # RustFS (object storage) + Mailpit (outbound SMTP capture) aren't
+      # available as GitHub `services:` cleanly (RustFS needs a non-root uid and
+      # a 200/403 healthcheck), so run them as plain docker containers.
+      - name: Start RustFS (S3-compatible object storage)
+        run: |
+          docker run -d --name rustfs \
+            -p 9557:9000 -p 9558:9001 \
+            -e RUSTFS_ACCESS_KEY=minioadmin \
+            -e RUSTFS_SECRET_KEY=minioadmin \
+            --user 10001:10001 \
+            rustfs/rustfs:latest
+
+      - name: Start Mailpit (outbound SMTP capture)
+        run: |
+          docker run -d --name mailpit \
+            -p 9552:1025 -p 9553:8025 \
+            -e MP_SMTP_AUTH_ACCEPT_ANY=true \
+            -e MP_SMTP_AUTH_ALLOW_INSECURE=true \
+            axllent/mailpit:latest
+
+      - name: Wait for RustFS
+        run: |
+          for i in $(seq 1 30); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:9557/ || true)
+            if [ "$code" = "200" ] || [ "$code" = "403" ]; then
+              echo "RustFS is up (HTTP $code)"; exit 0
+            fi
+            echo "waiting for RustFS… ($i, HTTP ${code:-none})"; sleep 2
+          done
+          echo "RustFS did not become ready"; docker logs rustfs || true; exit 1
+
+      - name: Wait for Mailpit
+        run: |
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:9553/readyz >/dev/null 2>&1 \
+               || curl -sf http://localhost:9553/ >/dev/null 2>&1; then
+              echo "Mailpit is up"; exit 0
+            fi
+            echo "waiting for Mailpit… ($i)"; sleep 2
+          done
+          echo "Mailpit did not become ready"; docker logs mailpit || true; exit 1
+
+      - name: Run migrations
+        run: pnpm db:migrate
+
+      # Seeds org_default + the default domain so API-key provisioning and inbox
+      # creation (which key off org_default / DEFAULT_DOMAINS) work in tests.
+      - name: Seed database
+        run: pnpm db:seed
+
+      - name: Start api / worker / smtp-inbound
+        run: |
+          mkdir -p /tmp/logs
+          pnpm --filter @myronai/api start        > /tmp/logs/api.log 2>&1 &
+          echo $! > /tmp/api.pid
+          pnpm --filter @myronai/worker start      > /tmp/logs/worker.log 2>&1 &
+          echo $! > /tmp/worker.pid
+          pnpm --filter @myronai/smtp-inbound start > /tmp/logs/smtp.log 2>&1 &
+          echo $! > /tmp/smtp.pid
+
+      - name: Wait for API health
+        run: |
+          for i in $(seq 1 60); do
+            if curl -sf http://localhost:9554/health >/dev/null 2>&1; then
+              echo "API is healthy"; exit 0
+            fi
+            echo "waiting for API… ($i)"; sleep 2
+          done
+          echo "API did not become healthy"
+          echo "=== api.log ==="; cat /tmp/logs/api.log || true
+          exit 1
+
+      - name: Wait for inbound SMTP
+        run: |
+          for i in $(seq 1 30); do
+            if (echo > /dev/tcp/127.0.0.1/9555) >/dev/null 2>&1; then
+              echo "SMTP inbound is listening"; exit 0
+            fi
+            echo "waiting for SMTP inbound… ($i)"; sleep 2
+          done
+          echo "SMTP inbound did not open"
+          echo "=== smtp.log ==="; cat /tmp/logs/smtp.log || true
+          exit 1
+
+      - name: Integration + parity + routing + workspace + srs + dmarc suites
+        working-directory: tests
+        run: |
+          npx tsx --test --test-reporter=spec --test-timeout=60000 \
+            src/index.ts \
+            src/parity.test.ts \
+            src/routing.ts \
+            src/workspace.ts \
+            src/srs-integration.test.ts \
+            src/dmarc-ingest.test.ts
+
+      - name: Dump service logs on failure
+        if: failure()
+        run: |
+          echo "=== api.log ==="   ; cat /tmp/logs/api.log    2>/dev/null || true
+          echo "=== worker.log ===" ; cat /tmp/logs/worker.log 2>/dev/null || true
+          echo "=== smtp.log ==="   ; cat /tmp/logs/smtp.log   2>/dev/null || true
+          echo "=== rustfs (docker) ===" ; docker logs rustfs 2>/dev/null || true
+          echo "=== mailpit (docker) ===" ; docker logs mailpit 2>/dev/null || true
+
+      - name: Stop background services
+        if: always()
+        run: |
+          for p in /tmp/api.pid /tmp/worker.pid /tmp/smtp.pid; do
+            [ -f "$p" ] && kill "$(cat "$p")" 2>/dev/null || true
+          done
+          docker rm -f rustfs mailpit 2>/dev/null || true

@@ -1,8 +1,12 @@
 #!/usr/bin/env node
+import { randomUUID } from "node:crypto";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import {
   CallToolRequestSchema,
+  isInitializeRequest,
   ListToolsRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 import { MyronAIClient, MyronAIError } from "@myronai/sdk";
@@ -12,7 +16,13 @@ import { MyronAIClient, MyronAIError } from "@myronai/sdk";
  *
  * Exposes inbox/message/search tools to MCP-compatible agents (Claude Desktop,
  * Cursor, etc.) so they can send/receive email with zero HTTP code. Backed by
- * an agent-scoped API key from MYRONAI_API_KEY (or MYRONAI_API_KEY).
+ * an agent-scoped API key from MYRONAI_API_KEY.
+ *
+ * Two transports are supported:
+ *   - stdio (default) — for local clients like Claude Desktop / Cursor.
+ *   - Streamable HTTP  — enabled with MCP_TRANSPORT=http (or by setting
+ *     MCP_HTTP_PORT). Serves the MCP SDK's Streamable HTTP protocol on
+ *     MCP_HTTP_PORT (default 8788) using node:http.
  *
  * Tool argument schemas mirror the API's Zod contracts, so they stay in sync.
  */
@@ -25,11 +35,22 @@ if (!apiKey) {
 
 const client = new MyronAIClient({ apiKey });
 
-const server = new Server(
-  { name: "myronai", version: "0.1.0" },
-  { capabilities: { tools: {} } },
-);
+/**
+ * Build a fully-wired MCP Server instance (tool list + dispatch handlers).
+ *
+ * stdio uses a single long-lived instance; Streamable HTTP creates one per
+ * session so each client gets its own transport binding.
+ */
+function buildServer(): Server {
+  const server = new Server(
+    { name: "myronai", version: "0.1.0" },
+    { capabilities: { tools: {} } },
+  );
+  registerHandlers(server);
+  return server;
+}
 
+function registerHandlers(server: Server): void {
 // ── tool definitions ───────────────────────────────────────────────────────
 server.setRequestHandler(ListToolsRequestSchema, async () => ({
   tools: [
@@ -408,7 +429,145 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     return { content: [{ type: "text", text }], isError: true };
   }
 });
+}
 
-const transport = new StdioServerTransport();
-await server.connect(transport);
-console.error("MyronAI MCP server running on stdio");
+// ── transport bootstrap ──────────────────────────────────────────────────────
+
+const httpPort = process.env.MCP_HTTP_PORT
+  ? Number.parseInt(process.env.MCP_HTTP_PORT, 10)
+  : undefined;
+const useHttp =
+  process.env.MCP_TRANSPORT?.toLowerCase() === "http" || httpPort !== undefined;
+
+if (useHttp) {
+  await startHttp(httpPort ?? 8788);
+} else {
+  const server = buildServer();
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+  console.error("MyronAI MCP server running on stdio");
+}
+
+/**
+ * Streamable HTTP transport.
+ *
+ * Follows the SDK's stateful session contract:
+ *   - An `initialize` POST with no session header spins up a fresh transport +
+ *     Server; the transport mints a session id and returns it via the
+ *     `mcp-session-id` response header.
+ *   - Subsequent requests carry that id in the `mcp-session-id` header and are
+ *     routed back to the same transport (POST for calls, GET for the SSE
+ *     stream, DELETE to end the session).
+ * The transport itself parses the body and drives the response, so we hand it
+ * the raw node:http `req`/`res`.
+ */
+async function startHttp(port: number): Promise<void> {
+  const transports = new Map<string, StreamableHTTPServerTransport>();
+
+  const httpServer = createServer(
+    (req: IncomingMessage, res: ServerResponse) => {
+      void handleHttpRequest(req, res, transports).catch((err) => {
+        console.error("MCP HTTP request failed:", err);
+        if (!res.headersSent) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+        }
+        if (!res.writableEnded) {
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              error: { code: -32603, message: "Internal server error" },
+              id: null,
+            }),
+          );
+        }
+      });
+    },
+  );
+
+  await new Promise<void>((resolve) => httpServer.listen(port, resolve));
+  console.error(
+    `MyronAI MCP server running on Streamable HTTP at http://localhost:${port}/`,
+  );
+}
+
+async function handleHttpRequest(
+  req: IncomingMessage,
+  res: ServerResponse,
+  transports: Map<string, StreamableHTTPServerTransport>,
+): Promise<void> {
+  const sessionId = req.headers["mcp-session-id"];
+  const existing = typeof sessionId === "string" ? transports.get(sessionId) : undefined;
+
+  if (existing) {
+    // Established session: hand GET/POST/DELETE straight to its transport.
+    await existing.handleRequest(req, res);
+    return;
+  }
+
+  if (req.method === "POST") {
+    // No/unknown session — the only valid POST here is an `initialize`.
+    const body = await readJsonBody(req);
+    if (isInitializeRequest(body)) {
+      const transport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: () => randomUUID(),
+        onsessioninitialized: (id) => {
+          transports.set(id, transport);
+        },
+        onsessionclosed: (id) => {
+          transports.delete(id);
+        },
+      });
+      transport.onclose = () => {
+        if (transport.sessionId) transports.delete(transport.sessionId);
+      };
+      const server = buildServer();
+      await server.connect(transport);
+      // Pass the already-parsed body so the transport doesn't re-read the stream.
+      await transport.handleRequest(req, res, body);
+      return;
+    }
+
+    res.writeHead(400, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        error: {
+          code: -32000,
+          message: "Bad Request: no valid session ID for non-initialize request",
+        },
+        id: null,
+      }),
+    );
+    return;
+  }
+
+  // GET/DELETE without a known session id.
+  res.writeHead(400, { "Content-Type": "application/json" });
+  res.end(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      error: { code: -32000, message: "Bad Request: missing or unknown session ID" },
+      id: null,
+    }),
+  );
+}
+
+function readJsonBody(req: IncomingMessage): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk) => chunks.push(chunk as Buffer));
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8");
+      if (!raw) {
+        resolve(undefined);
+        return;
+      }
+      try {
+        resolve(JSON.parse(raw));
+      } catch (err) {
+        reject(err);
+      }
+    });
+    req.on("error", reject);
+  });
+}

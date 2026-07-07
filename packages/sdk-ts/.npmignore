@@ -1,0 +1,8 @@
+# Only the built `dist/` output (plus README + package.json, always included by
+# npm) ships to the registry. Everything below is source/build metadata.
+src
+tsconfig.json
+tsconfig.tsbuildinfo
+*.tsbuildinfo
+*.map
+node_modules

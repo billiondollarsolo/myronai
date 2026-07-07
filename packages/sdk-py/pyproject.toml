@@ -5,15 +5,41 @@ build-backend = "hatchling.build"
 [project]
 name = "myronai"
 version = "0.1.0"
-description = "MyronAI Python SDK — agent-native email API client"
+description = "MyronAI Python SDK — agent-native email API client (an open-source AgentMail alternative)."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
-authors = [{ name = "MyronAI" }]
+authors = [{ name = "MyronAI", email = "hello@myronai.dev" }]
+keywords = ["email", "agent", "ai", "agentmail", "sdk"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Framework :: AsyncIO",
+    "Topic :: Communications :: Email",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
 dependencies = [
     "httpx>=0.27",
     "websockets>=12.0",
 ]
 
 [project.urls]
-Homepage = "https://github.com/example/myronai"
+Homepage = "https://github.com/billiondollarsolo/myronai"
+Repository = "https://github.com/billiondollarsolo/myronai"
+Documentation = "https://github.com/billiondollarsolo/myronai/tree/main/packages/sdk-py#readme"
+Issues = "https://github.com/billiondollarsolo/myronai/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/myronai"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "src/myronai",
+    "README.md",
+]

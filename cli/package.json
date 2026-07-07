@@ -1,15 +1,40 @@
 {
-  "name": "myronai",
+  "name": "@myronai/cli",
   "version": "0.1.0",
+  "description": "Command-line interface for MyronAI — agent-native email (an open-source AgentMail alternative). Manage inboxes, send/reply to email, drafts, webhooks, and domains from your terminal.",
+  "license": "MIT",
   "type": "module",
   "bin": {
-    "myronai": "./dist/index.js"
+    "myronai": "dist/index.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "keywords": [
+    "email",
+    "agent",
+    "ai",
+    "agentmail",
+    "cli"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/billiondollarsolo/myronai.git",
+    "directory": "cli"
+  },
+  "homepage": "https://github.com/billiondollarsolo/myronai/tree/main/cli#readme",
+  "bugs": {
+    "url": "https://github.com/billiondollarsolo/myronai/issues"
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "scripts": {
     "dev": "tsx src/index.ts",
     "build": "tsc -b",
     "start": "node dist/index.js",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "prepublishOnly": "tsc -b"
   },
   "dependencies": {
     "@myronai/sdk": "workspace:*",
