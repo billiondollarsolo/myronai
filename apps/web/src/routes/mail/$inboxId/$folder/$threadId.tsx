@@ -42,11 +42,15 @@ function ThreadView() {
   });
 
   const send = async (all: boolean) => {
-    if (!reply.trim() || !thread) return;
+    if (!reply.trim()) return;
+    const original = thread?.messages?.[thread.messages.length - 1];
+    if (!original) {
+      toast.error("Message not loaded yet");
+      return;
+    }
     try {
-      const original = thread.messages[thread.messages.length - 1];
       const path = all ? "reply-all" : "reply";
-      await api.post(`/v1/messages/${original!.id}/${path}`, { text: reply });
+      await api.post(`/v1/messages/${original.id}/${path}`, { text: reply });
       setReply("");
       toast.success(all ? "Reply-all queued" : "Reply queued");
     } catch (err) {

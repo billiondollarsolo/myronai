@@ -69,14 +69,9 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
             Create inbox
           </CommandItem>
           <CommandItem
-            onSelect={async () => {
+            onSelect={() => {
               onOpenChange(false);
-              const res = await api.post<{ id: string; state: string }>("/v1/approvals").catch(() => null);
-              if (!res) {
-                navigate({ to: "/approvals" });
-              } else {
-                navigate({ to: "/approvals" });
-              }
+              navigate({ to: "/approvals" });
             }}
           >
             <CheckCircle2 />

@@ -17,3 +17,8 @@ minio-data/
 
 __pycache__/
 *.pyc
+
+# Playwright
+apps/web/test-results/
+apps/web/playwright-report/
+apps/web/.playwright/

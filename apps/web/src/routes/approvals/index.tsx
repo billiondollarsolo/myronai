@@ -1,7 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CheckCircle2, Clock, Edit3, XCircle } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
 import { Badge } from "@/components/ui/badge";
@@ -74,17 +74,20 @@ function ApprovalsView() {
     onSuccess: () => {
       toast.success("Approved and sent");
       queryClient.invalidateQueries({ queryKey: ["approvals"] });
+      queryClient.invalidateQueries({ queryKey: ["drafts"] });
     },
     onError: (err) => toast.error("Approval failed", { description: err instanceof Error ? err.message : undefined }),
   });
 
   const rejectMutation = useMutation({
     mutationFn: ({ draftId, reason }: { draftId: string; reason?: string }) =>
-      api.post(`/v1/drafts/${draftId}/reject`, reason ? { reason } : undefined),
+      api.post(`/v1/drafts/${draftId}/reject`, reason ? { reason } : {}),
     onSuccess: () => {
       toast.success("Rejected");
       queryClient.invalidateQueries({ queryKey: ["approvals"] });
+      queryClient.invalidateQueries({ queryKey: ["drafts"] });
     },
+    onError: (err) => toast.error("Reject failed", { description: err instanceof Error ? err.message : undefined }),
   });
 
   return (
@@ -188,14 +191,15 @@ function EditDialog({
   const [subject, setSubject] = useState("");
   const [text, setText] = useState("");
 
-  // sync when draft changes
-  const key = draft?.id;
-  if (draft && key && (to === "" || subject === "")) {
-    // initialize once
-    setTo(draft.to.join(", "));
-    setSubject(draft.subject);
-    setText(draft.text ?? "");
-  }
+  // Re-seed the form when a different draft is opened (not during render — that
+  // fights the user's edits and can loop under Strict Mode).
+  useEffect(() => {
+    if (draft) {
+      setTo(draft.to.join(", "));
+      setSubject(draft.subject);
+      setText(draft.text ?? "");
+    }
+  }, [draft?.id]);
 
   return (
     <Dialog open={!!draft} onOpenChange={(o) => !o && onClose()}>
