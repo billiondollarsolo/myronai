@@ -1,4 +1,4 @@
-import { createFileRoute, Link } from "@tanstack/react-router";
+import { createFileRoute, Link, Outlet, useRouterState } from "@tanstack/react-router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { formatRelativeTime } from "@/lib/utils";
 import { api } from "@/lib/api";
@@ -45,6 +45,9 @@ const FOLDER_LABELS: Record<string, string> = {
 function FolderView() {
   const { inboxId, folder } = Route.useParams();
   const queryClient = useQueryClient();
+  // A thread is open when the URL has a $threadId segment beyond /mail/:inbox/:folder.
+  const pathname = useRouterState({ select: (s) => s.location.pathname });
+  const threadOpen = pathname.split("/").filter(Boolean).length > 3;
 
   const { data: inbox } = useQuery({
     queryKey: ["inbox", inboxId],
@@ -189,12 +192,19 @@ function FolderView() {
         </ScrollArea>
       </div>
 
-      {/* Reader pane */}
-      <div className="flex flex-1 items-center justify-center text-sm text-fg-subtle">
-        <div className="flex flex-col items-center gap-2">
-          <ArrowLeft className="size-4" />
-          Select a conversation
-        </div>
+      {/* Reader pane: renders the selected thread ($threadId child route) via
+          Outlet, or the empty state when no thread is open. */}
+      <div className="flex flex-1 overflow-hidden">
+        {threadOpen ? (
+          <Outlet />
+        ) : (
+          <div className="flex flex-1 items-center justify-center text-sm text-fg-subtle">
+            <div className="flex flex-col items-center gap-2">
+              <ArrowLeft className="size-4" />
+              Select a conversation
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );
