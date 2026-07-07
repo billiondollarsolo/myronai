@@ -1,212 +1,206 @@
-# MyronAI
+<p align="center">
+  <img src="docs/assets/logo.svg" alt="MyronAI" width="112" height="112" />
+</p>
 
-**Agent-native email with gated API access, a flexible human-approval engine, and a Linear-style WebUI.**
+<h1 align="center">MyronAI</h1>
 
-MyronAI gives AI agents real email inboxes they can send and receive through a scoped REST API, while humans manage mail, watch agent activity, and **approve outbound actions** through a fast keyboard-driven UI. Inspired by [agentmail.to](https://www.agentmail.to/), built to be self-hosted.
+<p align="center">
+  <strong>Give your AI agents a real email inbox — self-hosted, open source, with a human approval switch.</strong>
+</p>
 
-- 🔑 **Scoped API keys + RBAC** — keys carry `resource:action` scopes and inbox allow-lists; role presets (`reader`, `sender`, `agent`, `admin`) bundle common profiles.
-- ✅ **Approval-policy engine** — declarative rules decide whether an agent's send/reply/forward needs human sign-off, is allowed, or is denied. The default `agent` role routes outbound through approvals; admins can elevate trusted agents to auto-send.
-- 📨 **Real two-way email** — self-hosted inbound SMTP receiver + managed outbound providers (Resend, Postmark, Mailgun, SendGrid, Brevo, AWS SES, SMTP relay, Cloudflare Email Service). Reply history is stripped into agent-friendly `extracted_text`.
-- 🖥️ **Linear-style WebUI** — Vite + React + TanStack + Tailwind + Lucide. Global ⌘K palette, dense monochrome UI, approvals queue, domains & deliverability, API key management.
-- 🤖 **Agent surfaces** — TypeScript SDK, Python SDK, MCP server (for Claude/Cursor), and a CLI.
-- ⚡ **Real-time** — WebSocket stream + HMAC-signed webhooks with retries and a delivery log.
-- 🔁 **Idempotent** — `Idempotency-Key` header dedupes creates so agent retries don't duplicate.
-- 🔐 **Real auth** — better-auth: email/password + TOTP MFA + Google/GitHub social login. Login page, enrollment with QR + backup codes.
-- 🌐 **DNS verification** — RSA DKIM keypair per domain, live SPF/DKIM/DMARC checks, copy-paste records.
-- 📊 **Billing & quotas** — per-org plans with monthly limits (inboxes/messages/storage), usage metering, quota middleware.
-- 🔎 **Hybrid search** — Postgres FTS + pgvector semantic search (OpenAI embeddings), automatic FTS fallback.
-- 🧪 **Tested** — unit tests pass (mail utils, RBAC, crypto, DNS, embeddings); integration suite ready.
+<p align="center">
+  Create inboxes, send &amp; receive email, read verification codes, and keep a human in the loop —<br/>
+  all from a REST API, SDKs, an MCP server, or a CLI. The open alternative to <a href="https://www.agentmail.to/">AgentMail</a>.
+</p>
 
-## Quick start
+<p align="center">
+  <img src="https://img.shields.io/badge/status-alpha-orange" alt="Alpha" />
+  <img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License" />
+  <img src="https://img.shields.io/badge/self--hosted-100%25-6366f1" alt="Self-hosted" />
+  <img src="https://img.shields.io/badge/PRs-welcome-brightgreen" alt="PRs welcome" />
+</p>
+
+<p align="center">
+  <a href="#-quick-start-60-seconds">Quick start</a> ·
+  <a href="#-use-it-from-an-agent">Use from an agent</a> ·
+  <a href="#-myronai-vs-agentmail">vs AgentMail</a> ·
+  <a href="docs/README.md">Docs</a>
+</p>
+
+---
+
+> [!WARNING]
+> **MyronAI is alpha.** It's feature-complete and heavily tested, but it hasn't been battle-hardened in production yet. Expect rough edges, pin your version, and don't point it at anything you can't afford to break. Feedback and issues very welcome.
+
+## Why MyronAI?
+
+AI agents need email — to sign up for services, read verification codes, send notifications, and talk to humans. Managed services make you route all of that through someone else's cloud. **MyronAI is the open, self-hosted control plane for agent email:** you own the data, you bring your own sender, and every outbound action can be gated behind a human.
+
+- 🔐 **Self-hosted &amp; open source (MIT).** Your database, your infrastructure, no per-message pricing, no lock-in.
+- 🧑‍⚖️ **Human-in-the-loop.** A declarative policy engine can hold an agent's send/reply/forward for a human to **approve, edit, or reject** — the thing agent email actually needs and no one else ships.
+- 📨 **Real two-way email.** Inbound SMTP receiver + **9 outbound providers** (Resend, Postmark, Mailgun, SendGrid, Brevo, SES, SMTP relay, Cloudflare, or a local `log` provider). Bring your own reputation.
+- 🤖 **Built for agents.** TypeScript &amp; Python SDKs, an **MCP server** (stdio + HTTP) for Claude/Cursor, and a CLI — including a one-call `waitForCode()` that reads verification codes for you.
+- 🏢 **Multi-tenant.** Pods give each of your customers hard-isolated inboxes, domains, and scoped API keys.
+- 🖥️ **A real UI.** A fast, keyboard-driven web app for humans to read mail, watch agent activity, and clear the approvals queue.
+- ⚡ **Realtime + reliable.** WebSocket stream, HMAC-signed webhooks with retries, idempotency keys, full-text + semantic search, custom domains with SPF/DKIM/DMARC.
+
+## 🚀 Quick start (60 seconds)
+
+The whole stack — Postgres, Valkey, object storage, API, worker, inbound SMTP, and the web UI — runs with one command. No email provider needed to start: the default `log` provider prints outbound mail to stdout.
 
 ```bash
-# 1. Configure
+# 1. Clone
+git clone https://github.com/billiondollarsolo/myronai.git
+cd myronai
+
+# 2. Configure (only one value is required)
 cp .env.example .env
-# edit .env — at minimum set BETTER_AUTH_SECRET and a domain
+# Set a strong auth secret — required, the server refuses to start without it:
+#   BETTER_AUTH_SECRET=$(openssl rand -base64 48)
 
-# 2. Boot everything (postgres, valkey, minio, api, worker, smtp, web)
+# 3. Boot everything (first run auto-migrates + seeds)
 cd docker && docker compose up -d
-
-# 3. The first run auto-migrates + seeds. Then open:
-open http://localhost:5173   # Web UI
-open http://localhost:8787   # API
 ```
 
-Without provider credentials, outbound mail uses the **`log`** provider (prints to stdout) — so the whole stack runs end-to-end with zero external setup.
+Then open:
 
-## Architecture
-
-```
-apps/
-  api/            Hono REST + WebSocket server (the core)
-  smtp-inbound/   smtp-server daemon → parse → enqueue
-  worker/         BullMQ workers: ingest, outbound, webhooks, housekeeping
-  web/            Vite/React/TanStack/Lucide human UI
-  mcp-server/     MCP server exposing tools to AI agents
-packages/
-  db/             Drizzle schema + migrations (Postgres) — auth, billing, pgvector
-  contracts/      Zod schemas + RBAC scopes (shared source of truth)
-  core/           shared mail/thread/event/dns/billing/embedding utilities
-  config/         env validation + tsconfig presets
-  queue/          Valkey + BullMQ wrappers (Redis-compatible)
-  storage/        S3-compatible object store (local-fs fallback)
-  sdk-ts/         typed TypeScript SDK
-  sdk-py/         Python SDK
-cli/              `myronai` CLI
-docker/           Dockerfile + docker-compose
-tests/            unit + integration tests (node:test)
-```
-
-### Data flow
-
-```
-Inbound:  SMTP → smtp-inbound → object storage → Valkey queue
-          → worker parses → threading → Postgres → webhook + WS push
-
-Outbound: SDK/MCP/CLI → POST /v1/messages → policy engine
-          ├─ allow              → outbound worker → provider → webhook
-          └─ require_approval   → draft (pending) → human approves in UI
-                                                   → outbound worker → provider
-```
-
-## API (highlights)
-
-All agent routes are under `/v1` and authenticate with `Authorization: Bearer myronai_live_…`.
-
-| Method | Path | Scope | Notes |
-|---|---|---|---|
-| `GET` | `/v1/whoami` | any | verify key + see resolved scopes |
-| `POST`/`GET`/`DELETE` | `/v1/inboxes` | `inbox:write`/`read`/`delete` | idempotent create |
-| `GET` | `/v1/inboxes/:id/messages` | `messages:read` | thread list |
-| `POST` | `/v1/inboxes/:id/messages` | `messages:send` | **policy-gated** |
-| `POST` | `/v1/messages/:id/reply` | `messages:reply` | sets threading headers |
-| `GET` | `/v1/messages/search?q=` | `messages:search` | Postgres FTS |
-| `WS` | `/v1/stream?ticket=…` | `stream:read` | live events |
-| `POST` | `/v1/drafts/:id/approve` | human session | approve/edit/reject |
-
-See `packages/contracts/src/schemas.ts` for full request/response shapes.
-
-## Outbound providers
-
-Per-domain `outbound_provider` selects the sender. All read creds from env:
-
-| Provider | Env vars |
+| | URL |
 |---|---|
-| **log** (dev) | none |
-| Resend | `RESEND_API_KEY` |
-| Postmark | `POSTMARK_API_KEY` |
-| Mailgun | `MAILGUN_API_KEY`, `MAILGUN_DOMAIN`, `MAILGUN_REGION` |
-| SendGrid | `SENDGRID_API_KEY` |
-| Brevo | `BREVO_API_KEY` |
-| AWS SES | `SES_ACCESS_KEY_ID`, `SES_SECRET_ACCESS_KEY`, `SES_REGION` (or ambient SDK creds) |
-| SMTP relay (any SMTP server) | `SMTP_RELAY_HOST`, `SMTP_RELAY_PORT`, `SMTP_RELAY_USER`, `SMTP_RELAY_PASS` |
-| Cloudflare Email Service | `CLOUDFLARE_EMAIL_PROXY_URL`, `CLOUDFLARE_EMAIL_PROXY_TOKEN` (Worker binding proxy) |
+| 🖥️  Web UI | http://localhost:5173 |
+| 🔌  API | http://localhost:8787 |
+| 📖  Machine spec for agents | http://localhost:8787/openapi.json · http://localhost:8787/llms.txt |
 
-> **Note on Cloudflare:** Email Service sends from inside a Worker via `env.SEND_EMAIL.send(...)`, not over HTTP. The adapter calls a small send-proxy Worker you deploy to Cloudflare. Inbound via Cloudflare Email Routing can point at the smtp-inbound daemon.
+Create an account in the web UI, or give an agent an inbox + key instantly with zero credentials:
 
-## Using it from an agent
+```bash
+curl -s -X POST http://localhost:8787/v1/onboard -H 'content-type: application/json' -d '{"name":"my-agent"}'
+# → { "email_address": "...", "api_key": "myronai_live_...", "api_url": "..." }
+```
 
-**TypeScript SDK**
+That's it — your agent now has a working email address. 👉 Full guide: [docs/quickstart.md](docs/quickstart.md).
+
+## 🤖 Use it from an agent
+
+<details open>
+<summary><strong>TypeScript SDK</strong></summary>
+
 ```ts
 import { MyronAIClient } from "@myronai/sdk";
-const client = new MyronAIClient({ apiKey: process.env.MYRONAI_API_KEY! });
-const inbox = await client.inboxes.create({ display_name: "Support agent" });
-// May return a pending_approval draft depending on org policy:
-await client.messages.send(inbox.id, { to: ["x@y.com"], subject: "hi", text: "hello" });
-```
 
-**MCP server** (Claude Desktop / Cursor)
+const client = new MyronAIClient({ apiKey: process.env.MYRONAI_API_KEY! });
+
+const inbox = await client.inboxes.create({ display_name: "Signup bot" });
+
+// Sign up for a service, then read the verification code it emails you:
+const { code } = await client.waitForCode(inbox.id, { fromDomain: "github.com" });
+
+// Send an email (may return a pending_approval draft, depending on org policy):
+await client.messages.send(inbox.id, { to: ["ceo@acme.com"], subject: "Hi", text: "…" });
+```
+</details>
+
+<details>
+<summary><strong>Python SDK</strong></summary>
+
+```python
+from myronai import MyronAIClient
+
+client = MyronAIClient()                         # reads MYRONAI_API_KEY
+inbox = await client.inboxes.create({"display_name": "Signup bot"})
+code = await client.wait_for_code(inbox["id"], from_domain="github.com")
+```
+</details>
+
+<details>
+<summary><strong>MCP server (Claude Desktop / Cursor)</strong></summary>
+
 ```jsonc
-// ~/.config/claude/claude_desktop_config.json
 {
   "mcpServers": {
     "myronai": {
-      "command": "node",
-      "args": ["path/to/myronai/apps/mcp-server/dist/index.js"],
-      "env": { "MYRONAI_API_KEY": "myronai_live_..." }
+      "command": "npx",
+      "args": ["-y", "@myronai/mcp-server"],
+      "env": { "MYRONAI_API_KEY": "myronai_live_…", "MYRONAI_API_URL": "http://localhost:8787" }
     }
   }
 }
 ```
+Your agent gets tools for `create_inbox`, `send_message`, `reply_all_message`, `wait_for_verification_code`, and more. Also runs over HTTP with `MCP_TRANSPORT=http`.
+</details>
 
-**CLI**
+<details>
+<summary><strong>CLI</strong></summary>
+
 ```bash
-export MYRONAI_API_KEY=myronai_live_...
+export MYRONAI_API_KEY=myronai_live_…
 myronai inbox create --display-name "billing-agent"
-myronai message send inbox_abc --to customer@example.com --subject "Invoice" --text "..."
-myronai message search "invoice"
+myronai message send inbox_abc --to customer@example.com --subject "Invoice" --text "…"
+myronai message wait-for-code inbox_abc --from-domain stripe.com
+```
+</details>
+
+## ⚖️ MyronAI vs AgentMail
+
+Both give agents email. The difference is **who owns it** — and whether a human can step in.
+
+| | 🟣 **MyronAI** | ⚪ AgentMail |
+|---|:---:|:---:|
+| **Hosting** | Self-hosted, your infra | Managed SaaS |
+| **License** | Open source (MIT) | Proprietary |
+| **Pricing** | Free — you run it | Usage-based |
+| **Data ownership** | Your database | Their cloud |
+| **Outbound sending** | 9 providers, bring your own | Single managed infra |
+| **Human-in-the-loop approvals** | ✅ policy engine | ❌ |
+| **Multi-tenant (pods) + scoped keys** | ✅ | ✅ |
+| **Inboxes · threads · drafts · labels** | ✅ | ✅ |
+| **Reply-all · scheduled send · batch ops** | ✅ | ✅ |
+| **Webhooks + WebSockets** | ✅ | ✅ |
+| **MCP server** | ✅ stdio + HTTP | ✅ hosted |
+| **SDKs** | TS · Python · CLI | TS · Python · CLI |
+| **Verification-code extraction** | ✅ built-in helper | you build it |
+| **Inbound spam / SPF·DKIM verdicts** | ✅ | ✅ |
+| **Custom domains + DKIM/SPF/DMARC** | ✅ | ✅ |
+| **Managed deliverability &amp; reputation** | ➖ bring your own provider | ✅ |
+| **IMAP access** | ➖ on the roadmap | ✅ |
+| **SOC 2 · EU region · dedicated IPs** | ➖ your responsibility | ✅ |
+
+**Pick MyronAI** if you want to own your agent-email stack, avoid lock-in, and put a human in the loop. **Pick AgentMail** if you'd rather someone else run the infrastructure and own deliverability.
+
+## 🧭 How it works
+
+```
+Inbound   SMTP → parse → thread → store (Postgres) → webhook + WS push
+Outbound  API/SDK/MCP/CLI → approval policy ─┬─ allow            → provider → sent
+                                             └─ require_approval → human approves → sent
 ```
 
-**Python SDK**
-```python
-from myronai import MyronAIClient
-client = MyronAIClient()
-await client.inboxes.create({"display_name": "agent"})
+```
+apps/  api · worker · smtp-inbound · web · mcp-server
+pkgs/  db · contracts · core · config · queue · storage · sdk-ts · sdk-py
 ```
 
-## RBAC scopes
+TypeScript end-to-end: Hono API, BullMQ workers, Postgres + Drizzle, Valkey/Redis, S3-compatible storage, better-auth (password + TOTP + Google/GitHub), Vite/React web UI.
 
-| Preset | What it can do |
-|---|---|
-| `reader` | read inboxes/messages, search, stream |
-| `sender` | reader + send/reply/forward (no approval gating) |
-| `agent` | sender-ish, but **no `messages:send`** → outbound routed through approvals; can create drafts + write labels |
-| `admin` | everything, incl. key/webhook/policy management |
+## 📚 Docs
 
-API keys can be further restricted to specific `inbox_ids`.
+- **[Quickstart](docs/quickstart.md)** — up and running in a minute
+- **[Self-hosting](docs/self-hosting.md)** · **[Deploy: Docker](docs/deploy/docker.md) · [Railway](docs/deploy/railway.md) · [Render](docs/deploy/render.md) · [Fly](docs/deploy/fly.md)**
+- **[Outbound providers](docs/providers.md)** · **[Deliverability (SPF/DKIM/DMARC)](docs/deliverability.md)**
+- **[API reference](docs/api-reference.md)** · **[SDKs](docs/sdk.md)** · **[MCP](docs/mcp.md)** · **[CLI](docs/cli.md)** · **[Cookbook](docs/cookbook.md)**
 
-## Approval policies
-
-Declarative JSON rules in `approval_policies`. Each rule has AND-ed conditions and an effect:
-
-```jsonc
-{
-  "name": "Approve external + attachments",
-  "scope": "org",
-  "rules": [
-    { "conditions": [{ "field": "recipient_is_external", "op": "true" }], "effect": "require_approval" },
-    { "conditions": [{ "field": "has_attachment", "op": "true" }], "effect": "require_approval" }
-  ],
-  "default_effect": "allow"
-}
-```
-
-Condition fields: `recipient_domain`, `recipient_is_external`, `recipient_in_list`, `subject_matches`, `has_attachment`, `reply_all`, `message_size_gt`, `recipient_count_gt`.
-
-Effects: `require_approval` (creates a draft for the human queue), `allow`, `deny`.
-
-## Development
+## 🛠️ Development
 
 ```bash
 pnpm install
-pnpm dev          # all apps in watch mode (needs postgres + valkey running)
-pnpm db:migrate   # apply migrations
-pnpm db:seed      # seed org/user/domain/sample inbox
-pnpm typecheck    # tsc across the monorepo
-pnpm build        # build all packages/apps
+docker compose -f docker/docker-compose.test.yml up -d   # pg + valkey + mailpit + storage
+pnpm dev            # all apps in watch mode
+pnpm typecheck && pnpm build && pnpm test:unit
 ```
 
-## Status
+## 🤝 Contributing
 
-**AgentMail parity workstream complete** — see [`PARITY_STATUS.md`](PARITY_STATUS.md) for the full matrix. Highlights added: reply-all, scheduled send, batch thread ops, inbound spam/blocked/unauthenticated verdicts (SPF/DKIM via mailauth), directional allow/block lists, richer list/search filters + highlights, metrics API, webhook inbox filtering, WS event-type filtering, SSRF-guarded attachment URLs, domain zone-files, `/openapi.json` + `/llms.txt`, and expanded CLI/MCP/SDK surfaces. Three latent bugs were fixed in passing (broken WebSocket delivery, a subscribe race, and a message-list crash).
+It's alpha and there's plenty to do — issues and PRs are welcome. Please read [SECURITY.md](SECURITY.md) before reporting anything security-related (don't open a public issue for vulnerabilities).
 
-This is a complete greenfield implementation covering Phases 0–6 of `PLAN.md` plus all the previously-deferred hardening:
+## 📄 License
 
-- ✅ Monorepo foundation, core API with RBAC, inbound SMTP, 9 outbound providers, the approval engine, the WebUI, and all agent surfaces (TS SDK, MCP server, Python SDK, CLI).
-- ✅ **Real auth (better-auth)**: email/password + sessions + TOTP MFA + Google/GitHub social login. Login page, MFA enrollment with QR + backup codes, auth-aware routing, sign-out.
-- ✅ **DNS verification**: RSA DKIM keypair generation per domain, live SPF/DKIM/DMARC TXT resolution + matching, `POST /v1/admin/domains/:id/verify-dns`, UI with copy-paste records + verify button.
-- ✅ **Multi-tenant billing/quotas**: `plans` + `usage_events` tables, quota middleware (`assertQuota`) wired into inbox creation, usage recording in workers, admin endpoints (`GET /v1/admin/usage`, `PUT /v1/admin/plan`, `GET /v1/admin/quota/:metric`). No plan = unlimited.
-- ✅ **Semantic/vector search (pgvector)**: `message_embeddings` table, OpenAI embeddings worker (graceful no-op without `OPENAI_API_KEY`), hybrid search (FTS rank + cosine similarity) with automatic fallback to FTS-only.
-- ✅ **Tests**: 15 passing unit tests (mail utils, RBAC scopes, crypto, DNS, embeddings) + integration test suite ready for `docker compose up`.
-
-### Verification
-```bash
-pnpm typecheck    # clean
-pnpm build        # 13/13 tasks
-pnpm test:unit    # 15/15 pass
-# pnpm test:integration   # after `docker compose up`
-```
-
-## License
-
-MIT
+[MIT](LICENSE) © MyronAI. Inspired by [agentmail.to](https://www.agentmail.to/); built to be yours.
