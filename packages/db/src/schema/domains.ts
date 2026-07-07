@@ -1,5 +1,5 @@
 import { boolean, integer, jsonb, pgTable, text, timestamp } from "./_helpers.js";
-import { orgs, users } from "./org.js";
+import { orgs, users, pods } from "./org.js";
 
 // ── domains ─────────────────────────────────────────────────────────────────
 export const domains = pgTable("domains", {
@@ -7,6 +7,8 @@ export const domains = pgTable("domains", {
   org_id: text("org_id")
     .notNull()
     .references(() => orgs.id, { onDelete: "cascade" }),
+  // Pod (tenant) this domain belongs to. NULL = org-level (default pod).
+  pod_id: text("pod_id").references(() => pods.id, { onDelete: "set null" }),
   name: text("name").notNull(),
   dkim_selector: text("dkim_selector").default("myronai").notNull(),
   dkim_private_key: text("dkim_private_key"),
@@ -67,6 +69,8 @@ export const api_keys = pgTable("api_keys", {
   org_id: text("org_id")
     .notNull()
     .references(() => orgs.id, { onDelete: "cascade" }),
+  // Pod (tenant) this key is scoped to. NULL = org-level key (sees all pods).
+  pod_id: text("pod_id").references(() => pods.id, { onDelete: "cascade" }),
   name: text("name").notNull(),
   key_hash: text("key_hash").notNull().unique(),
   prefix: text("prefix").notNull(), // e.g. "myronai_live_abc…"
@@ -95,6 +99,8 @@ export const inboxes = pgTable("inboxes", {
   domain_id: text("domain_id")
     .notNull()
     .references(() => domains.id, { onDelete: "restrict" }),
+  // Pod (tenant) this inbox belongs to. NULL = org-level (default pod).
+  pod_id: text("pod_id").references(() => pods.id, { onDelete: "cascade" }),
   email_address: text("email_address").notNull().unique(),
   local_part: text("local_part").notNull(),
   agent_id: text("agent_id").references(() => agents.id, { onDelete: "set null" }),

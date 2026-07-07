@@ -89,10 +89,18 @@ keys.post(
     const { key, prefix, hash } = generateApiKey();
     const scopes = resolveScopes([...(body.scopes ?? []), ...(body.role ? [body.role as never] : [])]);
 
+    // Pod-scoping: if a pod is named, it must belong to this org. The resulting
+    // key can only see/create resources in that pod.
+    if (body.pod_id) {
+      const pod = (await db.select({ id: schema.pods.id }).from(schema.pods).where(and(eq(schema.pods.id, body.pod_id), eq(schema.pods.org_id, p.org_id))).limit(1))[0];
+      if (!pod) throw Errors.validation("pod_id does not belong to this organization");
+    }
+
     const id = `key_${randomId().slice(0, 20)}`;
     await db.insert(schema.api_keys).values({
       id,
       org_id: p.org_id,
+      pod_id: body.pod_id ?? null,
       name: body.name,
       key_hash: hash,
       prefix,
@@ -109,6 +117,7 @@ keys.post(
     const response = {
       id,
       org_id: p.org_id,
+      pod_id: body.pod_id ?? null,
       name: body.name,
       prefix,
       scopes,

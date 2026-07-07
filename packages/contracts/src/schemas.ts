@@ -63,6 +63,7 @@ export type Inbox = z.infer<typeof InboxSchema>;
 
 export const CreateInboxSchema = z.object({
   domain_id: idSchema.optional(),
+  pod_id: idSchema.optional(),
   local_part: localPartSchema.optional(),
   agent_id: idSchema.optional(),
   display_name: z.string().optional(),
@@ -312,8 +313,26 @@ export const CreateApiKeySchema = z.object({
   expires_at: isoDateSchema.nullable().optional(),
   rate_limit_per_minute: z.number().int().min(0).nullable().optional(),
   ip_allow_list: z.array(z.string()).nullable().optional(),
+  // Scope this key to a pod (tenant): it can only see/create resources in that pod.
+  pod_id: idSchema.nullable().optional(),
 });
 export type CreateApiKey = z.infer<typeof CreateApiKeySchema>;
+
+// ── pods (multi-tenancy) ────────────────────────────────────
+export const PodSchema = z.object({
+  id: idSchema,
+  org_id: idSchema,
+  name: z.string(),
+  key_prefix: z.string().nullable(),
+  created_at: isoDateSchema,
+});
+export type Pod = z.infer<typeof PodSchema>;
+
+export const CreatePodSchema = z.object({
+  name: z.string().min(1),
+  key_prefix: z.string().optional(),
+});
+export type CreatePod = z.infer<typeof CreatePodSchema>;
 
 export const PatchApiKeySchema = z.object({
   name: z.string().min(1).optional(),

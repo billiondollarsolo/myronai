@@ -27,8 +27,21 @@ export function startWebhooksWorker(connection: import("@myronai/queue").RedisCo
         .from(schema.webhooks)
         .where(and(eq(schema.webhooks.org_id, org_id), eq(schema.webhooks.status, "active")));
 
+      // Pod isolation: if any pod-scoped webhook subscribes to this event, resolve
+      // the event's inbox pod once so a pod webhook only fires for its own pod.
+      let eventPodId: string | null | undefined = undefined;
+      const anyPodScoped = webhooks.some((w) => w.pod_id && w.events.includes(event));
+      if (anyPodScoped && inbox_id) {
+        const row = await db.select({ pod_id: schema.inboxes.pod_id }).from(schema.inboxes).where(eq(schema.inboxes.id, inbox_id)).limit(1);
+        eventPodId = row[0]?.pod_id ?? null;
+      }
+
       const subscribed = webhooks.filter((w) => {
         if (!w.events.includes(event)) return false;
+        // Pod-scoped webhooks only receive events for inboxes in their pod.
+        if (w.pod_id) {
+          return eventPodId === w.pod_id;
+        }
         // inbox_ids filter: when set (non-empty), only deliver events for those inboxes.
         // Events without an inbox_id (e.g. domain.verified) are delivered only to
         // unfiltered webhooks.

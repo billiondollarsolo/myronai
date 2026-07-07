@@ -44,6 +44,7 @@ webhooks.post(
       .values({
         id,
         org_id: p.org_id,
+        pod_id: p.pod_id ?? null,
         url: body.url,
         events: body.events,
         inbox_ids: body.inbox_ids ?? null,

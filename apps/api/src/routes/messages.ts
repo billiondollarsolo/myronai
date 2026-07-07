@@ -5,7 +5,7 @@ import { and, desc, eq, sql, inArray, count, not, arrayOverlaps } from "drizzle-
 import { SendMessageSchema, ForwardMessageSchema, SearchMessagesSchema, type SendMessage } from "@myronai/contracts";
 import { db, schema } from "@myronai/db";
 import { randomId } from "@myronai/config";
-import { checkInboxAccess, requireAuth, requireScope, type AuthPrincipal } from "../lib/auth.js";
+import { checkInboxAccess, effectiveInboxIds, requireAuth, requireScope, type AuthPrincipal } from "../lib/auth.js";
 import { Errors } from "../lib/errors.js";
 import { getStore } from "@myronai/storage";
 import { lookupIdempotent, recordIdempotent } from "../lib/idempotency.js";
@@ -218,7 +218,10 @@ messages.post(
       .select()
       .from(schema.threads)
       .where(and(eq(schema.threads.org_id, p.org_id), inArray(schema.threads.id, ids)));
-    const accessible = rows.filter((t) => hasInboxAccess(p, t.org_id, t.inbox_id));
+    const podIds = p.pod_id != null ? new Set(await effectiveInboxIds(p)) : null;
+    const accessible = rows.filter(
+      (t) => hasInboxAccess(p, t.org_id, t.inbox_id) && (!podIds || podIds.has(t.inbox_id)),
+    );
     return c.json({ items: accessible.map(serializeThread), total: accessible.length });
   },
 );
@@ -236,7 +239,10 @@ messages.post(
       .select()
       .from(schema.threads)
       .where(and(eq(schema.threads.org_id, p.org_id), inArray(schema.threads.id, body.ids)));
-    const accessible = rows.filter((t) => hasInboxAccess(p, t.org_id, t.inbox_id));
+    const podIds = p.pod_id != null ? new Set(await effectiveInboxIds(p)) : null;
+    const accessible = rows.filter(
+      (t) => hasInboxAccess(p, t.org_id, t.inbox_id) && (!podIds || podIds.has(t.inbox_id)),
+    );
 
     const updated: string[] = [];
     for (const thread of accessible) {
@@ -269,7 +275,7 @@ messages.get("/v1/messages/search", requireAuth(), requireScope("messages:search
 
   const result = await hybridSearch({
     org_id: p.org_id,
-    inbox_ids: p.inbox_ids,
+    inbox_ids: await effectiveInboxIds(p),
     query: q,
     queryEmbedding,
     limit,

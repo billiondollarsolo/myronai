@@ -23,6 +23,8 @@ export interface AuthPrincipal {
   scopes: Scope[];
   /** inbox ids the principal may touch; null means all inboxes in the org. */
   inbox_ids: string[] | null;
+  /** pod (tenant) this principal is scoped to; null = org-level (all pods). */
+  pod_id?: string | null;
   agent_id?: string | null;
   // ── human-only ──
   user_role?: GlobalRole;
@@ -125,6 +127,7 @@ async function resolveApiKey(rawKey: string): Promise<AuthPrincipal | null> {
     org_id: row.org_id,
     scopes,
     inbox_ids: row.inbox_ids ?? null,
+    pod_id: row.pod_id ?? null,
     agent_id: row.agent_id,
   };
 }
@@ -311,11 +314,45 @@ export async function checkInboxAccess(
   if (principal.org_id !== inboxOrgId) {
     throw Errors.forbidden("Inbox belongs to a different organization");
   }
+  // Pod (tenant) isolation: a pod-scoped principal may only touch inboxes in its
+  // pod. Checked BEFORE the inbox_ids early-return, since a pod key is otherwise
+  // unrestricted (inbox_ids null) within its own pod.
+  if (principal.pod_id != null) {
+    const rows = await db
+      .select({ pod_id: schema.inboxes.pod_id })
+      .from(schema.inboxes)
+      .where(eq(schema.inboxes.id, inboxId))
+      .limit(1);
+    if (!rows[0] || rows[0].pod_id !== principal.pod_id) {
+      throw Errors.forbidden("Inbox belongs to a different pod");
+    }
+  }
   // inbox_ids null = unrestricted (admins, or keys without a restriction)
   if (principal.inbox_ids === null) return;
   if (!principal.inbox_ids.includes(inboxId)) {
     throw Errors.forbidden("You don't have access to this inbox");
   }
+}
+
+/** Inbox ids belonging to a pod (for pod-scoped list/search constraints). */
+export async function podInboxIds(orgId: string, podId: string): Promise<string[]> {
+  const rows = await db
+    .select({ id: schema.inboxes.id })
+    .from(schema.inboxes)
+    .where(and(eq(schema.inboxes.org_id, orgId), eq(schema.inboxes.pod_id, podId)));
+  return rows.map((r) => r.id);
+}
+
+/**
+ * Resolve the effective inbox-id constraint for read/list/search: intersect the
+ * principal's inbox_ids with its pod (if pod-scoped). Returns null only when the
+ * principal is unrestricted AND not pod-scoped (i.e. org-level, all inboxes).
+ */
+export async function effectiveInboxIds(p: AuthPrincipal): Promise<string[] | null> {
+  if (p.pod_id == null) return p.inbox_ids;
+  const podIds = await podInboxIds(p.org_id, p.pod_id);
+  if (p.inbox_ids === null) return podIds;
+  return p.inbox_ids.filter((id) => podIds.includes(id));
 }
 
 // ── Role/permission helpers (imperative, for use inside handlers) ──────────

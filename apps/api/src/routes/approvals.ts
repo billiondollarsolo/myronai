@@ -4,7 +4,7 @@ import { zValidator } from "@hono/zod-validator";
 import { and, desc, eq, inArray } from "drizzle-orm";
 import { db, schema } from "@myronai/db";
 import { randomId } from "@myronai/config";
-import { requireAuth, requireHuman, requireScope, type AuthPrincipal } from "../lib/auth.js";
+import { checkInboxAccess, requireAuth, requireHuman, requireScope, type AuthPrincipal } from "../lib/auth.js";
 import { Errors } from "../lib/errors.js";
 import { enqueue, QUEUES, type WebhookJob } from "@myronai/queue";
 import { publishEvent, makeEvent } from "@myronai/core";
@@ -75,7 +75,8 @@ approvals.get("/v1/drafts/:id", requireAuth(), requireScope("drafts:read"), asyn
   const rows = await db.select().from(schema.drafts).where(eq(schema.drafts.id, c.req.param("id"))).limit(1);
   const draft = rows[0];
   if (!draft) throw Errors.notFound("Draft not found");
-  if (p.type === "api_key" && draft.org_id !== p.org_id) throw Errors.forbidden();
+  // Enforces org + pod + inbox_ids (a pod-scoped key can't read another pod's draft).
+  await checkInboxAccess(p, draft.org_id, draft.inbox_id);
   return c.json(serializeDraft(draft));
 });
 
@@ -158,7 +159,7 @@ approvals.patch(
     const rows = await db.select().from(schema.drafts).where(eq(schema.drafts.id, draftId)).limit(1);
     const draft = rows[0];
     if (!draft) throw Errors.notFound("Draft not found");
-    if (draft.org_id !== p.org_id) throw Errors.forbidden();
+    await checkInboxAccess(p, draft.org_id, draft.inbox_id);
     const body = c.req.valid("json");
 
     // Scheduling: reschedule (future date), or cancel (null).
@@ -197,7 +198,7 @@ approvals.delete("/v1/drafts/:id", requireAuth(), requireScope("drafts:create"),
   const rows = await db.select().from(schema.drafts).where(eq(schema.drafts.id, draftId)).limit(1);
   const draft = rows[0];
   if (!draft) throw Errors.notFound("Draft not found");
-  if (draft.org_id !== p.org_id) throw Errors.forbidden();
+  await checkInboxAccess(p, draft.org_id, draft.inbox_id);
   await db.delete(schema.drafts).where(eq(schema.drafts.id, draftId));
   return c.json({ deleted: true, id: draftId });
 });
@@ -209,7 +210,7 @@ approvals.post("/v1/drafts/:id/send", requireAuth(), requireScope("drafts:create
   const rows = await db.select().from(schema.drafts).where(eq(schema.drafts.id, draftId)).limit(1);
   const draft = rows[0];
   if (!draft) throw Errors.notFound("Draft not found");
-  if (draft.org_id !== p.org_id) throw Errors.forbidden();
+  await checkInboxAccess(p, draft.org_id, draft.inbox_id);
   if (draft.state !== "draft") throw Errors.validation("Only saved drafts can be sent directly");
 
   const inbox = (await db.select().from(schema.inboxes).where(eq(schema.inboxes.id, draft.inbox_id)).limit(1))[0]!;
@@ -236,7 +237,7 @@ approvals.post("/v1/drafts/:id/send", requireAuth(), requireScope("drafts:create
 approvals.post("/v1/drafts/:id/approve", requireAuth(), requireHuman(), async (c) => {
   const p = c.get("principal")!;
   const draftId = c.req.param("id");
-  const draft = await loadDraft(draftId, p.org_id);
+  const draft = await loadDraft(draftId, p);
   if (draft.state !== "pending_approval") {
     throw Errors.conflict(`Draft is already ${draft.state}`);
   }
@@ -309,7 +310,7 @@ approvals.post(
   async (c) => {
     const p = c.get("principal")!;
     const draftId = c.req.param("id");
-    const draft = await loadDraft(draftId, p.org_id);
+    const draft = await loadDraft(draftId, p);
     if (draft.state !== "pending_approval") throw Errors.conflict(`Draft is already ${draft.state}`);
     const body = c.req.valid("json") ?? { reason: undefined };
 
@@ -340,7 +341,7 @@ approvals.post(
 approvals.post("/v1/drafts/:id/edit", requireAuth(), requireHuman(), zValidator("json", UpdateDraftSchema), async (c) => {
   const p = c.get("principal")!;
   const draftId = c.req.param("id");
-  const draft = await loadDraft(draftId, p.org_id);
+  const draft = await loadDraft(draftId, p);
   if (draft.state !== "pending_approval") throw Errors.conflict(`Draft is already ${draft.state}`);
   const body = c.req.valid("json");
 
@@ -447,10 +448,11 @@ approvals.delete("/v1/policies/:id", requireAuth(), requireHuman(), async (c) =>
 });
 
 // ── helpers ──────────────────────────────────────────────────────────────
-async function loadDraft(id: string, org_id: string) {
+async function loadDraft(id: string, p: AuthPrincipal) {
   const rows = await db.select().from(schema.drafts).where(eq(schema.drafts.id, id)).limit(1);
   const draft = rows[0];
   if (!draft) throw Errors.notFound("Draft not found");
-  if (draft.org_id !== org_id) throw Errors.forbidden();
+  // Enforces org + pod + inbox_ids scoping on the draft's inbox.
+  await checkInboxAccess(p, draft.org_id, draft.inbox_id);
   return draft;
 }

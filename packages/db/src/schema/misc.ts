@@ -7,6 +7,8 @@ export const webhooks = pgTable("webhooks", {
   org_id: text("org_id")
     .notNull()
     .references(() => orgs.id, { onDelete: "cascade" }),
+  // Pod (tenant) this webhook belongs to. NULL = org-level (all pods).
+  pod_id: text("pod_id"),
   url: text("url").notNull(),
   events: text("events").array().notNull().default([]),
   // Optional inbox filter: when non-empty, only events for these inboxes are delivered.

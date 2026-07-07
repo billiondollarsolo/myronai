@@ -59,6 +59,10 @@ inboxes.get("/v1/inboxes", requireAuth(), requireScope("inbox:read"), async (c) 
     const allowed = new Set(p.inbox_ids);
     visible = visible.filter((r) => allowed.has(r.id));
   }
+  // Pod (tenant) isolation: a pod-scoped principal only sees its pod's inboxes.
+  if (p.pod_id != null) {
+    visible = visible.filter((r) => r.pod_id === p.pod_id);
+  }
 
   // Stable ordering: personal first, then by email address.
   visible.sort((a, b) => {
@@ -133,6 +137,9 @@ inboxes.post(
       .values({
         id,
         org_id: p.org_id,
+        // Pod: a pod-scoped key creates in its own pod; an org-level principal
+        // may target a pod explicitly via body.pod_id.
+        pod_id: p.pod_id ?? body.pod_id ?? null,
         domain_id: domain.id,
         email_address: email,
         local_part: localPart,
@@ -266,6 +273,7 @@ export function serializeInbox(row: typeof schema.inboxes.$inferSelect) {
   return {
     id: row.id,
     org_id: row.org_id,
+    pod_id: row.pod_id,
     domain_id: row.domain_id,
     email_address: row.email_address,
     local_part: row.local_part,

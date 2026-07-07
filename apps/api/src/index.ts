@@ -22,6 +22,7 @@ import { onboard } from "./routes/onboard.js";
 import { feedback } from "./routes/feedback.js";
 import { lists } from "./routes/lists.js";
 import { metrics } from "./routes/metrics.js";
+import { pods } from "./routes/pods.js";
 import { authRoutes } from "./routes/auth.js";
 import type { AuthPrincipal } from "./lib/auth.js";
 import { attachWebSocket } from "./lib/ws.js";
@@ -82,6 +83,7 @@ app.route("/", ingest);
 app.route("/", feedback);
 app.route("/", lists);
 app.route("/", metrics);
+app.route("/", pods);
 
 // ── machine-readable API descriptors (agent-native DX) ─────────────────────
 // Auto-derived from the registered route table so they never drift from code.
