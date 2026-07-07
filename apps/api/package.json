@@ -1,0 +1,37 @@
+{
+  "name": "@myronai/api",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc -b",
+    "start": "node dist/index.js",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@myronai/config": "workspace:*",
+    "@myronai/contracts": "workspace:*",
+    "@myronai/core": "workspace:*",
+    "@myronai/db": "workspace:*",
+    "@myronai/queue": "workspace:*",
+    "@myronai/storage": "workspace:*",
+    "@hono/node-server": "^1.13.7",
+    "@hono/zod-validator": "^0.4.2",
+    "@otplib/preset-default": "^12.0.1",
+    "better-auth": "^1.2.0",
+    "drizzle-orm": "^0.45.2",
+    "hono": "^4.6.16",
+    "qrcode": "^1.5.4",
+    "ws": "^8.18.0",
+    "zod": "^3.24.1"
+  },
+  "devDependencies": {
+    "@myronai/config": "workspace:*",
+    "@types/node": "^22.10.2",
+    "@types/qrcode": "^1.5.5",
+    "@types/ws": "^8.5.13",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}

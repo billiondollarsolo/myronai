@@ -1,0 +1,87 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root, .light {
+    /* Linear-inspired light theme — bright surface, restrained contrast. */
+    --bg: 0 0% 100%;
+    --bg-subtle: 240 6% 97%;
+    --bg-muted: 240 5% 92%;
+    --fg: 240 10% 11%;
+    --fg-muted: 240 4% 40%;
+    --fg-subtle: 240 4% 56%;
+    --border: 240 6% 88%;
+    --border-strong: 240 6% 72%;
+    --accent: 255 78% 58%;
+    --accent-fg: 0 0% 100%;
+    --success: 142 55% 40%;
+    --warning: 38 90% 48%;
+    --danger: 0 70% 52%;
+    --radius: 0.5rem;
+  }
+
+  .dark {
+    /* Linear-inspired monochrome dark theme with a violet accent. */
+    --bg: 240 7% 8%;
+    --bg-subtle: 240 6% 10%;
+    --bg-muted: 240 5% 14%;
+    --fg: 240 5% 96%;
+    --fg-muted: 240 4% 70%;
+    --fg-subtle: 240 4% 50%;
+    --border: 240 4% 18%;
+    --border-strong: 240 4% 26%;
+    --accent: 255 85% 66%;
+    --accent-fg: 0 0% 100%;
+    --success: 142 60% 50%;
+    --warning: 38 92% 55%;
+    --danger: 0 72% 58%;
+    --radius: 0.5rem;
+  }
+
+  * {
+    border-color: hsl(var(--border));
+  }
+
+  html, body, #root {
+    height: 100%;
+  }
+
+  body {
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  /* Thin, dark scrollbars to match the aesthetic. */
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb {
+    background: hsl(var(--border-strong));
+    border-radius: 4px;
+  }
+  ::-webkit-scrollbar-thumb:hover { background: hsl(var(--fg-subtle)); }
+
+  ::selection {
+    background: hsl(var(--accent) / 0.3);
+  }
+}
+
+@layer components {
+  /* Dense, monochrome, keyboard-friendly control baseline. */
+  .input {
+    @apply h-8 w-full rounded-md border border-border bg-bg-subtle px-2.5 text-sm
+           text-fg placeholder:text-fg-subtle
+           focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent
+           transition-colors;
+  }
+
+  .label {
+    @apply text-xs font-medium text-fg-muted;
+  }
+
+  .kbd {
+    @apply inline-flex h-5 min-w-5 items-center justify-center rounded border border-border
+           bg-bg-muted px-1 font-mono text-[10px] text-fg-subtle;
+  }
+}

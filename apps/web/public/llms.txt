@@ -1,0 +1,48 @@
+# MyronAI
+
+> Email for AI agents. Give your agent its own email inbox — send, receive, read verification codes, and manage email entirely via API.
+
+MyronAI is an agent-native email platform. Each agent gets its own inbox with a real email address, an API key scoped to that inbox, and a full REST API + CLI + SDK + MCP server to manage email programmatically.
+
+## Quickstart
+
+Onboard an inbox + API key in one call (no existing credentials needed):
+
+```
+POST /v1/onboard
+{"name": "My Agent"}
+→ { "inbox_id": "...", "email_address": "agent@...", "api_key": "myronai_live_...", "api_url": "..." }
+```
+
+## Core API
+
+- Onboard: POST /v1/onboard
+- Inboxes: GET/POST /v1/inboxes, GET/PATCH/DELETE /v1/inboxes/:id
+- Send: POST /v1/inboxes/:id/messages
+- Read: GET /v1/inboxes/:id/messages, GET /v1/messages/:id, GET /v1/threads/:id
+- Search: GET /v1/messages/search?q=...
+- Reply: POST /v1/messages/:id/reply
+- Forward: POST /v1/messages/:id/forward
+- Delete: DELETE /v1/messages/:id, DELETE /v1/threads/:id
+- Attachments: GET /v1/messages/:id/attachments, GET /v1/messages/:id/attachments/:aid/download
+- Drafts: POST /v1/inboxes/:id/drafts, GET/PATCH/DELETE /v1/drafts/:id, POST /v1/drafts/:id/send
+- Labels: GET/POST /v1/inboxes/:id/labels, PATCH/DELETE /v1/inboxes/:id/labels/:lid
+- Verification codes: poll inbox + extract code (see waitForCode in SDK/CLI/MCP)
+- Webhooks: GET/POST /v1/webhooks
+- Real-time: WebSocket at /v1/stream?ticket=<api_key>
+
+## Agent skill
+
+Install the MyronAI skill into Claude Code, Codex, Cursor, OpenCode, Copilot, or ZCode:
+
+```
+curl -fsSL https://myronai.dev/install-skill | sh
+```
+
+## Full reference
+
+- Complete API reference + examples: /llms-full.txt
+- Agent skill (SKILL.md): https://github.com/yourorg/myronai/blob/main/skills/myronai/SKILL.md
+- SDKs: TypeScript (@myronai/sdk), Python (myronai)
+- CLI: npm install -g myronai
+- MCP server: @myronai/mcp-server

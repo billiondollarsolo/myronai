@@ -1,0 +1,32 @@
+{
+  "name": "@myronai/tests",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test --test-reporter=spec --test-timeout=30000 dist/index.js",
+    "test:unit": "tsx --test --test-reporter=spec --test-timeout=15000 src/unit.ts",
+    "test:integration": "tsx --test --test-reporter=spec --test-timeout=60000 src/index.ts",
+    "build": "tsc -b",
+    "typecheck": "tsc --noEmit",
+    "test:routing": "tsx --test --test-reporter=spec --test-timeout=60000 src/routing.ts",
+    "test:workspace": "tsx --test --test-reporter=spec --test-timeout=60000 src/workspace.ts"
+  },
+  "dependencies": {
+    "@myronai/config": "workspace:*",
+    "@myronai/contracts": "workspace:*",
+    "@myronai/db": "workspace:*",
+    "@myronai/sdk": "workspace:*",
+    "@myronai/queue": "workspace:*",
+    "nodemailer": "^6.9.16",
+    "@myronai/core": "workspace:*",
+    "postgres": "^3.4.5"
+  },
+  "devDependencies": {
+    "@myronai/config": "workspace:*",
+    "@types/node": "^22.10.2",
+    "@types/nodemailer": "^6.4.17",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}

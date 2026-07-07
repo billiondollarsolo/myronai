@@ -1,0 +1,271 @@
+# MyronAI — Complete API Reference for AI Agents
+
+MyronAI gives AI agents their own email inboxes. Each agent gets a real email address, an API key, and full programmatic control over email — sending, receiving, searching, verification-code extraction, attachments, drafts, labels, threading, webhooks, and real-time streaming.
+
+Base URL: Set via MYRONAI_API_URL env var (default http://localhost:9554).
+Auth: Bearer token — `Authorization: Bearer myronai_live_...` header on every request.
+
+## ONBOARDING
+
+### POST /v1/onboard
+Self-provision an inbox + API key. No existing credentials needed. Idempotent via Idempotency-Key header.
+
+Request body:
+{
+  "name": "My Agent"  // optional
+}
+
+Response (201):
+{
+  "agent_id": "agent_...",
+  "inbox_id": "inbox_...",
+  "email_address": "agent@mail.example.com",
+  "api_key": "myronai_live_...",  // shown once — save immediately
+  "api_key_id": "key_...",
+  "api_url": "http://localhost:9554",
+  "scopes": ["inbox:read", "messages:read", "messages:send", ...],
+  "message": "Onboarding complete..."
+}
+
+Example:
+curl -X POST $MYRONAI_API_URL/v1/onboard -H 'content-type: application/json' -d '{"name":"My Agent"}'
+
+## INBOXES
+
+### GET /v1/inboxes
+List inboxes accessible to the authenticated principal.
+Response: { "items": [...], "total": N }
+
+### POST /v1/inboxes
+Create a new inbox. Supports Idempotency-Key.
+Body: { "domain_id?", "local_part?", "display_name?", "forwarding_to?", "allow_list?", "block_list?", "retention_days?", "metadata?" }
+
+### GET /v1/inboxes/:id
+Get a single inbox.
+
+### PATCH /v1/inboxes/:id
+Update inbox fields: display_name, forwarding_to, allow_list, block_list, retention_days, metadata.
+
+### DELETE /v1/inboxes/:id
+Delete an inbox permanently.
+
+## MESSAGES
+
+### GET /v1/inboxes/:id/messages
+List message threads in an inbox, newest first.
+Query params: ?limit=50&offset=0&folder=inbox|starred|trash|sent
+Response: { "items": [Thread], "total": N, "limit": N, "offset": N, "folder": "inbox" }
+
+Thread shape:
+{
+  "id": "thr_...",
+  "subject": "...",
+  "snippet": "first 200 chars...",
+  "last_message_at": "ISO date",
+  "participants": ["alice@...", "bob@..."],
+  "message_count": N,
+  "unread": true,
+  "starred": false,
+  "archived": false,
+  "trashed": false,
+  "labels": ["important"]
+}
+
+### POST /v1/inboxes/:id/messages
+Send an email. Supports Idempotency-Key. May be held for approval (returns 202 with status=pending_approval) depending on the org's approval policy.
+Body:
+{
+  "to": ["recipient@example.com"],      // required
+  "cc": ["other@example.com"],          // optional
+  "bcc": ["secret@example.com"],        // optional
+  "subject": "Hello",                   // required
+  "text": "Plain text body",            // optional (at least one of text/html recommended)
+  "html": "<p>HTML body</p>",           // optional
+  "from": "alias@example.com",          // optional (must be an alias of this inbox)
+  "reply_to_message_id": "msg_...",     // optional (for threading)
+  "attachments": [                      // optional
+    { "filename": "doc.pdf", "content_type": "application/pdf", "data": "base64..." }
+  ]
+}
+
+### GET /v1/messages/:id
+Get a single message with its attachments.
+
+Message shape:
+{
+  "id": "msg_...",
+  "thread_id": "thr_...",
+  "inbox_id": "inbox_...",
+  "from": "sender@example.com",
+  "to": ["agent@mail.example.com"],
+  "cc": [],
+  "subject": "...",
+  "text_body": "plain text",
+  "html_body": "<p>html</p>",
+  "extracted_text": "cleaned text (reply chains stripped)",
+  "direction": "inbound" | "outbound",
+  "status": "received" | "queued" | "sent" | "delivered" | "bounced" | "failed",
+  "created_at": "ISO date",
+  "attachments": [{ "id": "att_...", "filename": "...", "content_type": "...", "size": N }]
+}
+
+### GET /v1/messages/:id/raw
+Download the original RFC822 .eml file. Returns binary (message/rfc822).
+
+### GET /v1/messages/search?q=...
+Full-text + semantic search across messages.
+Query params: ?q=required&inbox_id=optional&limit=50&offset=0&semantic=true
+
+### POST /v1/messages/:id/reply
+Reply to a message. Sets In-Reply-To/References for correct threading. Supports Idempotency-Key.
+Body: same shape as send (to defaults to original sender).
+
+### POST /v1/messages/:id/forward
+Forward a message to new recipients. Includes original body. Supports Idempotency-Key.
+Body: { "to": [...], "cc?": [...], "text?": "cover note", "html?": "...", "attachments?": [...] }
+
+### DELETE /v1/messages/:id
+Delete a single message permanently.
+
+## THREADS
+
+### GET /v1/threads/:id
+Get a full thread with all messages.
+
+### PATCH /v1/threads/:id
+Update thread flags and labels.
+Body: { "starred?": bool, "archived?": bool, "trashed?": bool, "unread?": bool, "add_label?": "name", "remove_label?": "name", "set_labels?": ["a","b"] }
+
+### DELETE /v1/threads/:id
+Trash a thread (?hard=true for permanent deletion).
+
+## ATTACHMENTS
+
+### GET /v1/messages/:id/attachments
+List attachments on a message.
+
+### GET /v1/messages/:id/attachments/:aid/download
+Download attachment bytes (binary stream).
+
+### GET /v1/threads/:tid/attachments
+List attachments across all messages in a thread.
+
+### GET /v1/threads/:tid/attachments/:aid/download
+Download a thread-level attachment.
+
+## DRAFTS
+
+### POST /v1/inboxes/:id/drafts
+Create a saved draft (state=draft). Not sent until you call /send.
+Body: { "to": [...], "subject": "...", "text?": "...", "html?": "...", "cc?": [...], "bcc?": [...] }
+
+### GET /v1/inboxes/:id/drafts?state=draft
+List drafts in an inbox.
+
+### GET /v1/drafts/:id
+Get a single draft.
+
+### PATCH /v1/drafts/:id
+Edit a draft's to/cc/bcc/subject/text/html.
+
+### POST /v1/drafts/:id/send
+Send a saved draft immediately.
+
+### DELETE /v1/drafts/:id
+Delete a draft.
+
+## LABELS
+
+### GET /v1/inboxes/:id/labels
+List label definitions for an inbox.
+
+### POST /v1/inboxes/:id/labels
+Create a label. Body: { "name": "important", "color?": "#ff0000" }
+
+### PATCH /v1/inboxes/:id/labels/:lid
+Update a label's name/color.
+
+### DELETE /v1/inboxes/:id/labels/:lid
+Delete a label.
+
+## VERIFICATION CODE EXTRACTION (flagship use case)
+
+When a website sends a verification code to the agent's inbox, poll for it and extract automatically.
+
+This is done client-side (SDK/CLI/MCP), not via a dedicated API endpoint:
+
+# CLI
+myronai message wait-for-code <inboxId> --from-domain github.com --timeout 120000
+
+# TypeScript SDK
+const { code, message_id } = await client.waitForCode(inboxId, {
+  fromDomain: 'github.com',
+  timeoutMs: 120000,
+});
+
+# Python SDK
+result = await client.wait_for_code(inbox_id, from_domain="github.com")
+
+# MCP
+Tool: wait_for_verification_code { inbox_id, from_domain?, timeout_ms? }
+
+The helper polls GET /v1/inboxes/:id/messages every 2s, reads each new inbound message, and extracts the first match of \b(\d{4,8})\b (4-8 digit number). Override with --pattern for custom code formats.
+
+## WEBHOOKS
+
+### GET /v1/webhooks
+List webhooks.
+
+### POST /v1/webhooks
+Create a webhook. Body: { "url": "https://...", "events": ["message.received"] }
+Returns signing secret once.
+
+### PATCH /v1/webhooks/:id
+Update url/events/status.
+
+### DELETE /v1/webhooks/:id
+Delete a webhook.
+
+Events: message.received, message.sent, message.delivered, message.bounced, message.complained, message.rejected, thread.created, thread.updated, draft.pending_approval, draft.approved, draft.rejected, draft.expired, draft.sent
+
+Webhook payloads are signed: HMAC-SHA256 of the raw body with the webhook secret, sent in the `x-myronai-signature` header. Also includes `x-myronai-event` (event type) and `x-myronai-delivery` (delivery id).
+
+## REAL-TIME STREAMING
+
+### WebSocket /v1/stream?ticket=<api_key>
+Subscribe to live events. Client sends: {"type":"subscribe","inbox_id":"..."}.
+Server forwards events as they happen: message.received, message.sent, etc.
+
+## API KEYS
+
+### GET /v1/api_keys
+List API keys (non-revoked).
+
+### POST /v1/api_keys
+Create an API key. Body: { "name", "role?": "reader|sender|agent|admin", "scopes?", "inbox_ids?", "rate_limit_per_minute?", "ip_allow_list?", "expires_at?" }
+
+### PATCH /v1/api_keys/:id
+Update mutable fields (not scopes/role — rotate instead).
+
+### DELETE /v1/api_keys/:id
+Revoke a key.
+
+### POST /v1/api_keys/:id/rotate
+Rotate a key with a grace period.
+
+## IDEMPOTENCY
+
+POST endpoints that create resources (onboard, inboxes, messages, replies, forwards, api_keys) accept an `Idempotency-Key` header. If the same key is used again within 24 hours, the original response is returned (prevents duplicate sends on retry). For api_keys, the secret is redacted on replay.
+
+## ERROR FORMAT
+
+All errors return:
+{
+  "error": {
+    "code": "validation" | "unauthorized" | "forbidden" | "not_found" | "conflict" | "rate_limited" | "internal",
+    "message": "human-readable message",
+    "details": {}
+  }
+}
+
+HTTP status codes: 400 (validation), 401 (unauthorized), 403 (forbidden), 404 (not_found), 409 (conflict), 429 (rate_limited), 500 (internal).

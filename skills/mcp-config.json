@@ -1,0 +1,49 @@
+{
+  "$comment": "MyronAI MCP server configuration snippets. Copy the relevant block into your tool's MCP config file. The server runs via stdio (no port needed).",
+  "claude_desktop": {
+    "$comment": "Add this to ~/Library/Application Support/Claude/claude_desktop_config.json (macOS) or %APPDATA%/Claude/claude_desktop_config.json (Windows)",
+    "mcpServers": {
+      "myronai": {
+        "command": "npx",
+        "args": ["-y", "@myronai/mcp-server"],
+        "env": {
+          "MYRONAI_API_KEY": "YOUR_API_KEY_HERE",
+          "MYRONAI_API_URL": "http://localhost:9554"
+        }
+      }
+    }
+  },
+  "cursor": {
+    "$comment": "Add this to .cursor/mcp.json in your project or ~/.cursor/mcp.json globally",
+    "mcpServers": {
+      "myronai": {
+        "command": "npx",
+        "args": ["-y", "@myronai/mcp-server"],
+        "env": {
+          "MYRONAI_API_KEY": "YOUR_API_KEY_HERE",
+          "MYRONAI_API_URL": "http://localhost:9554"
+        }
+      }
+    }
+  },
+  "vscode": {
+    "$comment": "For GitHub Copilot / VS Code MCP support. Add to settings.json under 'mcp.servers'",
+    "myronai": {
+      "command": "npx",
+      "args": ["-y", "@myronai/mcp-server"],
+      "env": {
+        "MYRONAI_API_KEY": "YOUR_API_KEY_HERE",
+        "MYRONAI_API_URL": "http://localhost:9554"
+      }
+    }
+  },
+  "generic": {
+    "$comment": "Any MCP-compatible client that reads a config file. Structure: mcpServers.<name>.{command, args, env}",
+    "command": "npx",
+    "args": ["-y", "@myronai/mcp-server"],
+    "env": {
+      "MYRONAI_API_KEY": "YOUR_API_KEY_HERE",
+      "MYRONAI_API_URL": "http://localhost:9554"
+    }
+  }
+}

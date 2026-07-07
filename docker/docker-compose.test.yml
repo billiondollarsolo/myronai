@@ -1,0 +1,87 @@
+# Test infrastructure: Postgres (with pgvector) + Valkey + Mailpit.
+#
+# Minimal stack for running integration tests and local dev against real
+# services. Brings up the databases + Mailpit (SMTP capture for outbound) — the
+# API/worker/smtp-inbound run on the host via `pnpm dev` so you get hot reload.
+#
+#   docker compose -f docker/docker-compose.test.yml up -d
+#
+# All services use ports in the 9550-9553 range to avoid clashes with local
+# defaults and other projects:
+#   9550  postgres     DATABASE_URL=postgres://myronai:myronai@localhost:9550/myronai
+#   9551  valkey       REDIS_URL=redis://localhost:9551
+#   9552  mailpit SMTP (outbound relay target)  SMTP_RELAY_HOST=localhost SMTP_RELAY_PORT=9552
+#   9553  mailpit web UI + REST API  →  http://localhost:9553
+#   9557  rustfs S3 API   S3_ENDPOINT=http://localhost:9557  (object storage)
+#   9558  rustfs console  →  http://localhost:9558
+#
+# Postgres uses pgvector/pgvector image so semantic search works out of the box.
+# Valkey is a drop-in Redis fork (same RESP protocol); ioredis + BullMQ work
+# unchanged against it. Mailpit captures outbound SMTP for inspection.
+# RustFS provides S3-compatible object storage (replaces MinIO) for raw EML +
+# attachments. @myronai/storage talks the standard S3 API, so it's a drop-in.
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: myronai
+      POSTGRES_PASSWORD: myronai
+      POSTGRES_DB: myronai
+    ports:
+      - "9550:5432"
+    volumes:
+      - pgdata-test:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U myronai"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  valkey:
+    image: valkey/valkey:8-alpine
+    ports:
+      - "9551:6379"
+    volumes:
+      - valkey-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "valkey-cli ping | grep -q PONG"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    command: ["valkey-server", "--appendonly", "yes"]
+
+  mailpit:
+    image: axllent/mailpit:latest
+    ports:
+      - "9552:1025"   # SMTP — point SMTP_RELAY_HOST/PORT here to capture outbound
+      - "9553:8025"   # web UI + REST API for inspecting captured mail
+    environment:
+      MP_SMTP_AUTH_ACCEPT_ANY: "true"
+      MP_SMTP_AUTH_ALLOW_INSECURE: "true"
+
+  # RustFS: S3-compatible object storage (Rust-based, Apache-2.0). Replaces
+  # MinIO. @myronai/storage uses @aws-sdk/client-s3, so zero code changes.
+  rustfs:
+    image: rustfs/rustfs:latest
+    environment:
+      RUSTFS_ACCESS_KEY: minioadmin
+      RUSTFS_SECRET_KEY: minioadmin
+    ports:
+      - "9557:9000"   # S3 API  →  S3_ENDPOINT=http://localhost:9557
+      - "9558:9001"   # console →  http://localhost:9558
+    volumes:
+      - rustfs-test-data:/data
+    user: "10001:10001"
+    healthcheck:
+      # 403 is the expected response to an unauthenticated root request (proves
+      # the S3 server is up). Accept 200/403 as healthy.
+      test: ["CMD-SHELL", "code=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:9000/); [ \"$code\" = \"200\" ] || [ \"$code\" = \"403\" ]"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  pgdata-test:
+  valkey-data:
+  rustfs-test-data:

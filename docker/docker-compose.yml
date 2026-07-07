@@ -1,0 +1,132 @@
+# MyronAI local / self-host stack.
+#
+#   docker compose up
+#
+# Brings up Postgres (pgvector), Valkey (Redis-compatible), MinIO (object
+# storage), then the API, worker, SMTP inbound daemon, and the Web UI. The
+# first run also runs migrations + seed. See .env.example for configuration;
+# copy to .env and edit.
+#
+# Outbound mail defaults to the "log" provider (prints to stdout). Set
+# DEFAULT_OUTBOUND_PROVIDER + provider creds in .env to send real mail.
+#
+# Valkey is used instead of Redis. It's a wire-compatible (RESP) Linux Foundation
+# fork; ioredis and BullMQ work against it unchanged. The service is named
+# `redis` for legacy compatibility with depends_on + connection strings.
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: myronai
+      POSTGRES_PASSWORD: myronai
+      POSTGRES_DB: myronai
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U myronai"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: valkey/valkey:8-alpine
+    ports:
+      - "6379:6379"
+    volumes:
+      - valkey-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "valkey-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    command: ["valkey-server", "--appendonly", "yes"]
+
+  # Object storage for raw EML + attachments. RustFS replaces MinIO: it's a
+  # Rust-based, Apache-2.0, 100% S3-API-compatible server. @myronai/storage talks
+  # the standard S3 protocol, so this is a pure Docker swap — no code changes.
+  # Same ports as MinIO (9000 S3 API, 9001 console) for drop-in parity.
+  rustfs:
+    image: rustfs/rustfs:latest
+    environment:
+      RUSTFS_ACCESS_KEY: minioadmin
+      RUSTFS_SECRET_KEY: minioadmin
+    ports:
+      - "9000:9000"   # S3 API
+      - "9001:9001"   # web console
+    volumes:
+      - rustfs-data:/data
+    # RustFS runs as non-root (UID 10001); ensure the volume is writable.
+    user: "10001:10001"
+    healthcheck:
+      # 403 is the expected response to an unauthenticated root request.
+      test: ["CMD-SHELL", "code=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:9000/); [ \"$code\" = \"200\" ] || [ \"$code\" = \"403\" ]"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # One-shot: run migrations + seed, then exit.
+  migrate:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    command: ["sh", "-c", "pnpm --filter @myronai/db migrate && pnpm --filter @myronai/db seed"]
+    env_file: ../.env
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    command: ["node", "apps/api/dist/index.js"]
+    env_file: ../.env
+    ports:
+      - "8787:8787"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
+  worker:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    command: ["node", "apps/worker/dist/index.js"]
+    env_file: ../.env
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
+  smtp:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    command: ["node", "apps/smtp-inbound/dist/index.js"]
+    env_file: ../.env
+    ports:
+      - "2525:2525"
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  web:
+    image: nginx:alpine
+    volumes:
+      - ../apps/web/dist:/usr/share/nginx/html:ro
+      - ./web-nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    ports:
+      - "5173:80"
+    depends_on:
+      - api
+
+volumes:
+  pgdata:
+  valkey-data:
+  rustfs-data:

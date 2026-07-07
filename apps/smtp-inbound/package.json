@@ -1,0 +1,31 @@
+{
+  "name": "@myronai/smtp-inbound",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc -b",
+    "start": "node dist/index.js",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@myronai/config": "workspace:*",
+    "@myronai/db": "workspace:*",
+    "@myronai/queue": "workspace:*",
+    "@myronai/storage": "workspace:*",
+    "drizzle-orm": "^0.45.2",
+    "mailparser": "^3.7.1",
+    "nodemailer": "^6.9.16",
+    "smtp-server": "^3.13.6"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "@types/mailparser": "^3.4.5",
+    "@types/nodemailer": "^6.4.17",
+    "@types/smtp-server": "^3.5.10",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "@myronai/config": "workspace:*"
+  }
+}

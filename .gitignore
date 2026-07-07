@@ -1,0 +1,16 @@
+node_modules
+dist
+build
+.next
+.turbo
+coverage
+*.log
+.env
+.env.local
+.env.*.local
+.DS_Store
+*.tsbuildinfo
+data/
+pgdata/
+redis-data/
+minio-data/
