@@ -37,20 +37,36 @@ the docker test stack).
 - **Message-list 500**: the initial verdict-exclusion used a hand-rolled array SQL that drizzle mis-parameterized; switched to `arrayOverlaps`.
 - Root `package.json` `test:unit`/`test:integration` pointed at a nonexistent script.
 
-## Still deferred (large / decision-gated)
+## OSS hardening (post-parity)
 
-Only two items remain, both genuinely large and gated on a product decision.
-Neither blocks agent or human workflows.
+To position MyronAI as a trustworthy self-hosted alternative, a second push
+shipped the credibility + adoption layer (multi-agent orchestrated, integrated
++ verified centrally):
 
-- **Pods / hard multi-tenancy**: the `pods` table exists as a hook, but full
-  pod-scoped API keys + `pod_id` columns threaded through every query is a
-  multi-day change touching most of the data layer. Single-org is correct today
-  and `resolveOrgByDomain` is already multi-org-safe. Build this when
-  multi-tenant hosting is actually on the roadmap.
+- **Tier 0 credibility**: MIT `LICENSE`; `BETTER_AUTH_SECRET` enforced (prod
+  refuses to start on a placeholder/short secret) + `SECURITY.md`; the SDK / CLI
+  / MCP-server / Python SDK made publishable (metadata, READMEs, `release.yml`);
+  a Streamable **HTTP transport** for the MCP server (alongside stdio); a full
+  `docs/` set (quickstart, self-hosting, deploy recipes, providers,
+  deliverability, api-reference, sdk/mcp/cli, cookbook); CI runs typecheck +
+  build + unit + a docker-backed integration job.
+- **Web UI**: audited every page in a real browser + a Playwright E2E suite.
+  Fixed a **critical routing bug** (the folder route had no `<Outlet>`, so no
+  email could be opened) and a landmine where committed compiled `.js` shadowed
+  `.tsx` sources (the app served stale code), plus five smaller bugs.
+- **Pods / hard multi-tenancy** — **shipped.** `pod_id` on inboxes/domains/
+  api_keys/webhooks; a pod-scoped API key can only touch its pod. Enforced at the
+  `checkInboxAccess` chokepoint + across metrics/webhooks/domains/lists/search/
+  batch/WS/SMTP-submission. Hardened by two adversarial security workflows (8
+  agents) that hunted cross-pod bypasses; every confirmed leak was fixed and a
+  10-vector isolation suite locks it in.
+
+## Still deferred (decision-gated)
+
 - **IMAP server** (`:993`, IDLE): lets legacy mail clients read agent inboxes. A
   significant new daemon on top of the messages table. The REST/SDK/MCP surface —
-  and now authenticated **SMTP submission** (shipped above) — already cover
-  agent send/receive, so IMAP is deferred until there's a real client-compat need.
+  and authenticated **SMTP submission** — already cover agent send/receive, so
+  IMAP waits until there's a real client-compatibility need.
 
 ## Validation
 
