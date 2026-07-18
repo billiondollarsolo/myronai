@@ -26,6 +26,60 @@ export class MyronAIError extends Error {
   }
 }
 
+const CODE_KEYWORDS = /\b(code|verification|otp|passcode|pin|one[- ]?time)\b/i;
+
+/** Strip HTML tags for code extraction (keep text content). */
+function stripHtml(html: string): string {
+  return html.replace(/<script[\s\S]*?<\/script>/gi, " ").replace(/<style[\s\S]*?<\/style>/gi, " ").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
+}
+
+/**
+ * Extract a verification code from subject/body. Prefers keyword-adjacent
+ * matches over the first digit run (so "© 2026 … code: 48291" returns 48291).
+ * When `requireDigit` is true (default alphanumeric pattern), pure letter tokens are skipped.
+ * Exported for unit tests.
+ */
+export function extractVerificationCode(
+  subject: string,
+  textBody: string | null | undefined,
+  htmlBody: string | null | undefined,
+  codeRegex: RegExp,
+  requireDigit = true,
+): string | null {
+  const textFirst = `${subject} ${textBody ?? ""}`.trim();
+  const htmlFallback = htmlBody ? stripHtml(htmlBody) : "";
+  // Prefer plain text; fall back to stripped HTML when text has no match.
+  for (const haystack of [textFirst, htmlFallback].filter((h) => h.length > 0)) {
+    const re = new RegExp(codeRegex.source, codeRegex.flags.includes("g") ? codeRegex.flags : codeRegex.flags + "g");
+    const candidates: { code: string; index: number }[] = [];
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(haystack)) !== null) {
+      const code = m[1] ?? m[0];
+      if (requireDigit && !/\d/.test(code)) continue;
+      candidates.push({ code, index: m.index });
+    }
+    if (candidates.length === 0) continue;
+    // Prefer candidate nearest a verification keyword.
+    let best = candidates[0]!;
+    let bestDist = Infinity;
+    for (const c of candidates) {
+      const windowStart = Math.max(0, c.index - 40);
+      const window = haystack.slice(windowStart, c.index + c.code.length + 10);
+      if (CODE_KEYWORDS.test(window)) {
+        const kw = window.search(CODE_KEYWORDS);
+        const dist = Math.abs(c.index - windowStart - kw);
+        if (dist < bestDist) {
+          bestDist = dist;
+          best = c;
+        }
+      }
+    }
+    if (bestDist < Infinity) return best.code;
+    return candidates[0]!.code;
+  }
+  return null;
+}
+
 export class MyronAIClient {
   private apiKey: string;
   private baseUrl: string;
@@ -268,15 +322,15 @@ export class MyronAIClient {
 
   /**
    * Wait for a verification code to arrive in an inbox. Polls the inbox for new
-   * messages, extracts the code (4-8 digit number or 6-char alphanumeric),
-   * and returns it. The flagship use case: agent signs up for a website, the
-   * site emails a code, the agent reads it here and completes signup.
+   * messages, extracts a keyword-adjacent alphanumeric/digit code, and returns it.
+   * The flagship use case: agent signs up for a website, the site emails a code,
+   * the agent reads it here and completes signup.
    *
    * @param inboxId The inbox to poll.
    * @param opts.fromDomain Only look at messages from this domain (e.g. "github.com").
    * @param opts.timeoutMs How long to wait before giving up (default 120s).
    * @param opts.pollIntervalMs How often to check (default 2s).
-   * @param opts.pattern Custom regex to extract the code (default: \b(\d{4,8})\b).
+   * @param opts.pattern Custom regex (default: \b([A-Z0-9]{4,8})\b with digit guard).
    * @returns The extracted code + the source message.
    */
   async waitForCode(inboxId: string): Promise<{ code: string; message_id: string; from: string; subject: string }>;
@@ -294,31 +348,40 @@ export class MyronAIClient {
   } = {}): Promise<{ code: string; message_id: string; from: string; subject: string }> {
     const timeout = opts.timeoutMs ?? 120_000;
     const interval = opts.pollIntervalMs ?? 2000;
-    const codeRegex = new RegExp(opts.pattern ?? "\\b(\\d{4,8})\\b");
-    const seen = new Set<string>();
+    const customPattern = opts.pattern;
+    // Default: alphanumeric 4–8 chars; digit-presence guard rejects pure words.
+    const defaultSource = "\\b([A-Z0-9]{4,8})\\b";
+    const codeRegex = new RegExp(customPattern ?? defaultSource, customPattern ? "gi" : "gi");
+    const seenMessages = new Set<string>();
     const start = Date.now();
 
     while (Date.now() - start < timeout) {
       const list = await this.messages.list(inboxId, { limit: 10 });
-      // Check each thread's most recent message for a code.
       for (const thread of list.items) {
-        if (seen.has(thread.id)) continue;
-        seen.add(thread.id);
         const full = await this.messages.getThread(thread.id);
-        const latest = full.messages[full.messages.length - 1];
-        if (!latest || latest.direction !== "inbound") continue;
-        if (opts.fromDomain && !latest.from.includes(opts.fromDomain)) continue;
+        // Examine every inbound message (not just the last) so confirm-then-code
+        // flows that append a second message are found.
+        for (const msg of full.messages) {
+          if (seenMessages.has(msg.id)) continue;
+          seenMessages.add(msg.id);
+          if (msg.direction !== "inbound") continue;
+          if (opts.fromDomain && !msg.from.includes(opts.fromDomain)) continue;
 
-        // Search subject + body for the code
-        const haystack = `${latest.subject} ${latest.text_body ?? ""} ${latest.html_body ?? ""}`;
-        const match = haystack.match(codeRegex);
-        if (match) {
-          return {
-            code: match[1] ?? match[0],
-            message_id: latest.id,
-            from: latest.from,
-            subject: latest.subject,
-          };
+          const code = extractVerificationCode(
+            msg.subject,
+            msg.text_body,
+            msg.html_body,
+            codeRegex,
+            !customPattern,
+          );
+          if (code) {
+            return {
+              code,
+              message_id: msg.id,
+              from: msg.from,
+              subject: msg.subject,
+            };
+          }
         }
       }
       await new Promise((r) => setTimeout(r, interval));

@@ -1,10 +1,12 @@
 import { Hono } from "hono";
 import { zValidator } from "@hono/zod-validator";
 import { z } from "zod";
-import { and, desc, eq, or, isNull } from "drizzle-orm";
+import { and, count, desc, eq, or, isNull } from "drizzle-orm";
 import { db, schema } from "@myronai/db";
 import {
   generateDkimKeyPair,
+  encryptSecret,
+  decryptSecret,
   publicKeyForDns,
   verifyDomainDns,
   expectedRecords,
@@ -13,15 +15,27 @@ import {
   checkQuota,
   publishEvent,
   makeEvent,
+  auditFromPrincipal,
   type QuotaMetric,
 } from "@myronai/core";
 import { enqueue, QUEUES } from "@myronai/queue";
 import { requireAuth, requireHuman, requireRole, requireScope, type AuthPrincipal } from "../lib/auth.js";
 import { assertAdmin } from "../lib/auth.js";
 import { Errors } from "../lib/errors.js";
+import { parsePagination } from "../lib/http.js";
 
 type Vars = { principal: AuthPrincipal };
 export const admin = new Hono<{ Variables: Vars }>();
+
+/** Strip DKIM private keys from domain rows before serializing to clients. */
+export function redactDomain<T extends Record<string, unknown>>(row: T): Omit<T, "dkim_private_key" | "dkim_previous_private_key"> {
+  const {
+    dkim_private_key: _pk,
+    dkim_previous_private_key: _ppk,
+    ...safe
+  } = row as T & { dkim_private_key?: unknown; dkim_previous_private_key?: unknown };
+  return safe;
+}
 
 // GET /v1/admin/domains
 admin.get("/v1/admin/domains", requireAuth(), requireScope("domains:manage"), async (c) => {
@@ -37,7 +51,7 @@ admin.get("/v1/admin/domains", requireAuth(), requireScope("domains:manage"), as
         p.pod_id != null ? or(eq(schema.domains.pod_id, p.pod_id), isNull(schema.domains.pod_id)) : undefined,
       ),
     );
-  return c.json({ items: rows, total: rows.length });
+  return c.json({ items: rows.map((r) => redactDomain(r as Record<string, unknown>)), total: rows.length });
 });
 
 /** For a pod-scoped key, a domain must be in its pod or org-level (shared). */
@@ -69,14 +83,15 @@ admin.post(
         id,
         org_id: p.org_id,
         name: body.name,
-        dkim_private_key: privateKey,
+        dkim_private_key: encryptSecret(privateKey),
         dkim_public_key: publicKey,
         outbound_provider: (body.outbound_provider as "resend" | "ses" | "postmark" | "log") ?? "log",
         is_default: false,
       })
       .returning();
 
-    return c.json({ ...created!, dns_records: expectedRecords(body.name, "myronai", publicKeyDns, (body.outbound_provider as never) ?? "log") }, 201);
+    const safe = redactDomain(created! as Record<string, unknown>);
+    return c.json({ ...safe, dns_records: expectedRecords(body.name, "myronai", publicKeyDns, (body.outbound_provider as never) ?? "log") }, 201);
   },
 );
 
@@ -114,6 +129,12 @@ admin.post("/v1/admin/domains/:id/verify-dns", requireAuth(), requireHuman(), as
       },
     })
     .where(eq(schema.domains.id, id));
+
+  await auditFromPrincipal(p, "domain.verify", "domain", id, {
+    spf_ok: result.spf.matches,
+    dkim_ok: result.dkim.matches,
+    dmarc_ok: result.dmarc.matches,
+  });
 
   // Emit domain.verified once, on the transition to fully verified.
   if (nowVerified && !wasVerified) {
@@ -183,7 +204,7 @@ admin.get("/v1/admin/domains/:id/zone-file", requireAuth(), requireScope("domain
 admin.get("/v1/admin/audit", requireAuth(), requireHuman(), async (c) => {
   const p = c.get("principal")!;
   assertAdmin(c);
-  const limit = Number(c.req.query("limit") ?? 100);
+  const { limit } = parsePagination(c, { defLimit: 100, maxLimit: 500 });
   const rows = await db
     .select()
     .from(schema.audit_log)
@@ -193,31 +214,36 @@ admin.get("/v1/admin/audit", requireAuth(), requireHuman(), async (c) => {
   return c.json({ items: rows, total: rows.length });
 });
 
-// GET /v1/admin/stats — overview counters
+// GET /v1/admin/stats — overview counters (SQL aggregates, not full-table select)
 admin.get("/v1/admin/stats", requireAuth(), requireHuman(), async (c) => {
   const p = c.get("principal")!;
-  const [inboxesCount] = (await db
-    .select({ count: schema.inboxes.id })
+  const [inboxCount] = await db
+    .select({ c: count() })
     .from(schema.inboxes)
-    .where(eq(schema.inboxes.org_id, p.org_id)));
-  const inboxRows = await db.select().from(schema.inboxes).where(eq(schema.inboxes.org_id, p.org_id));
-  const agentRows = await db.select().from(schema.agents).where(eq(schema.agents.org_id, p.org_id));
-  const pendingApprovals = await db
-    .select()
+    .where(eq(schema.inboxes.org_id, p.org_id));
+  const [agentCount] = await db
+    .select({ c: count() })
+    .from(schema.agents)
+    .where(eq(schema.agents.org_id, p.org_id));
+  const [pendingApprovals] = await db
+    .select({ c: count() })
     .from(schema.approval_requests)
     .where(and(eq(schema.approval_requests.org_id, p.org_id), eq(schema.approval_requests.status, "pending")));
-  const pendingDrafts = await db
-    .select()
+  const [pendingDrafts] = await db
+    .select({ c: count() })
     .from(schema.drafts)
     .where(and(eq(schema.drafts.org_id, p.org_id), eq(schema.drafts.state, "pending_approval")));
-  const msgCount = await db.select({ count: schema.messages.id }).from(schema.messages).where(eq(schema.messages.org_id, p.org_id));
+  const [msgCount] = await db
+    .select({ c: count() })
+    .from(schema.messages)
+    .where(eq(schema.messages.org_id, p.org_id));
 
   return c.json({
-    inboxes: inboxRows.length,
-    agents: agentRows.length,
-    messages: msgCount.length,
-    pending_approvals: pendingApprovals.length,
-    pending_drafts: pendingDrafts.length,
+    inboxes: inboxCount?.c ?? 0,
+    agents: agentCount?.c ?? 0,
+    messages: msgCount?.c ?? 0,
+    pending_approvals: pendingApprovals?.c ?? 0,
+    pending_drafts: pendingDrafts?.c ?? 0,
   });
 });
 
@@ -314,7 +340,7 @@ admin.get("/v1/admin/quota/:metric", requireAuth(), requireHuman(), async (c) =>
 admin.get("/v1/admin/events", requireAuth(), requireHuman(), async (c) => {
   const p = c.get("principal")!;
   const category = c.req.query("category");
-  const limit = Number(c.req.query("limit") ?? 100);
+  const { limit } = parsePagination(c, { defLimit: 100, maxLimit: 500 });
   const conds = [eq(schema.event_log.org_id, p.org_id)];
   if (category) conds.push(eq(schema.event_log.category, category));
   const rows = await db
@@ -359,8 +385,10 @@ admin.patch(
     const [org] = await db.select().from(schema.orgs).where(eq(schema.orgs.id, p.org_id)).limit(1);
     if (!org) throw Errors.notFound("Org not found");
     const settings = (org.settings ?? {}) as { audit?: Record<string, unknown> };
+    const prev = { ...(settings.audit ?? {}) };
     settings.audit = { ...(settings.audit ?? {}), ...body };
     await db.update(schema.orgs).set({ settings }).where(eq(schema.orgs.id, p.org_id));
+    await auditFromPrincipal(p, "audit_settings.change", "org", p.org_id, { before: prev, after: settings.audit });
     return c.json({ settings: settings.audit });
   },
 );
@@ -375,12 +403,25 @@ admin.post(
     const p = c.get("principal")!;
     const id = c.req.param("id");
     const body = c.req.valid("json");
+    // When setting a catch-all inbox, require same-org + same-domain ownership.
+    if (body.inbox_id != null) {
+      const inboxRows = await db
+        .select()
+        .from(schema.inboxes)
+        .where(eq(schema.inboxes.id, body.inbox_id))
+        .limit(1);
+      const inbox = inboxRows[0];
+      if (!inbox || inbox.org_id !== p.org_id || inbox.domain_id !== id) {
+        throw Errors.notFound("Inbox not found");
+      }
+    }
     const [updated] = await db
       .update(schema.domains)
       .set({ catch_all_inbox_id: body.inbox_id })
       .where(and(eq(schema.domains.id, id), eq(schema.domains.org_id, p.org_id)))
       .returning();
     if (!updated) throw Errors.notFound("Domain not found");
+    await auditFromPrincipal(p, "domain.catch_all", "domain", id, { catch_all_inbox_id: body.inbox_id });
     return c.json({ id: updated.id, catch_all_inbox_id: updated.catch_all_inbox_id });
   },
 );
@@ -422,7 +463,7 @@ admin.patch(
       .where(and(eq(schema.domains.id, id), eq(schema.domains.org_id, p.org_id)))
       .returning();
     if (!updated) throw Errors.notFound("Domain not found");
-    return c.json(updated);
+    return c.json(redactDomain(updated as Record<string, unknown>));
   },
 );
 
@@ -449,12 +490,17 @@ admin.post("/v1/admin/domains/:id/rotate-dkim", requireAuth(), requireRole("owne
     .set({
       // Save the old selector for the grace window
       dkim_previous_selector: domain.dkim_selector,
-      dkim_previous_private_key: domain.dkim_private_key,
+      // The current key is already in stored form (encrypted or legacy plaintext).
+      // Normalize via decrypt→encrypt so legacy plaintext gets encrypted on move
+      // while an already-encrypted value is not double-wrapped.
+      dkim_previous_private_key: domain.dkim_private_key
+        ? encryptSecret(decryptSecret(domain.dkim_private_key))
+        : domain.dkim_private_key,
       dkim_previous_public_key: domain.dkim_public_key,
       dkim_rotated_at: new Date(),
       // Promote the new key
       dkim_selector: newSelector,
-      dkim_private_key: privateKey,
+      dkim_private_key: encryptSecret(privateKey),
       dkim_public_key: publicKey,
       // DNS will need re-verification
       dkim_ok: false,
@@ -463,6 +509,10 @@ admin.post("/v1/admin/domains/:id/rotate-dkim", requireAuth(), requireRole("owne
     .returning();
 
   const graceDays = Number(process.env.DKIM_ROTATION_GRACE_DAYS ?? "14");
+  await auditFromPrincipal(p, "domain.dkim_rotate", "domain", id, {
+    new_selector: newSelector,
+    previous_selector: domain.dkim_selector,
+  });
   return c.json({
     domain: updated!.name,
     new_selector: newSelector,
@@ -563,6 +613,7 @@ admin.delete("/v1/admin/suppressions/:id", requireAuth(), requireRole("owner", "
   await db
     .delete(schema.suppressions)
     .where(and(eq(schema.suppressions.id, id), eq(schema.suppressions.org_id, p.org_id)));
+  await auditFromPrincipal(p, "suppression.delete", "suppression", id);
   return c.json({ deleted: true, id });
 });
 

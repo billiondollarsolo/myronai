@@ -32,13 +32,18 @@ export class BrevoProvider implements IOutboundProvider {
       })),
     };
 
+    const reqHeaders: Record<string, string> = {
+      "api-key": this.apiKey,
+      "content-type": "application/json",
+      accept: "application/json",
+    };
+    if (msg.idempotencyKey) {
+      reqHeaders["Idempotency-Key"] = msg.idempotencyKey;
+    }
+
     const res = await fetch("https://api.brevo.com/v3/smtp/email", {
       method: "POST",
-      headers: {
-        "api-key": this.apiKey,
-        "content-type": "application/json",
-        accept: "application/json",
-      },
+      headers: reqHeaders,
       body: JSON.stringify(body),
     });
 

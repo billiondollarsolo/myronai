@@ -10,6 +10,8 @@ import type { Scanner, ScanContext } from "./types.js";
  */
 export class ClamavScanner implements Scanner {
   readonly name = "clamav";
+  /** Virus scanner: a silent outage must not fail-open when fail-closed is set. */
+  readonly rejectClass = true;
   constructor(private readonly host: string, private readonly port: number) {}
 
   async scan(ctx: ScanContext): Promise<ScanResult> {

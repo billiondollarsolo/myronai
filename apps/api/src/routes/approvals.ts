@@ -4,16 +4,79 @@ import { zValidator } from "@hono/zod-validator";
 import { and, desc, eq, inArray } from "drizzle-orm";
 import { db, schema } from "@myronai/db";
 import { randomId } from "@myronai/config";
-import { checkInboxAccess, requireAuth, requireHuman, requireScope, type AuthPrincipal } from "../lib/auth.js";
+import {
+  canApproveFor,
+  checkInboxAccess,
+  requireAuth,
+  requireHuman,
+  requireScope,
+  type AuthPrincipal,
+} from "../lib/auth.js";
 import { Errors } from "../lib/errors.js";
 import { enqueue, QUEUES, type WebhookJob } from "@myronai/queue";
-import { publishEvent, makeEvent } from "@myronai/core";
-import { lookupIdempotent, recordIdempotent } from "../lib/idempotency.js";
+import { auditFromPrincipal, publishEvent, makeEvent } from "@myronai/core";
 import { loadInbox } from "./inboxes.js";
 import { createOutboundMessage, serializeDraft, serializeMessage } from "./messages.js";
+import { evaluatePolicy, draftActionContext, type PolicyDecision } from "../lib/policy.js";
 
 type Vars = { principal: AuthPrincipal };
 export const approvals = new Hono<{ Variables: Vars }>();
+
+type DraftRow = typeof schema.drafts.$inferSelect;
+
+/**
+ * Evaluate the approval policy for dispatching a draft (immediate or scheduled).
+ * Closes the send-without-approval bypass: the saved-draft send and
+ * scheduled-send paths must gate on the same policy as a direct send.
+ */
+async function draftPolicyDecision(draft: {
+  agent_id: string | null;
+  inbox_id: string;
+  org_id: string;
+  to_addresses: string[];
+  cc_addresses?: string[] | null;
+  bcc_addresses?: string[] | null;
+  subject: string;
+  text_body?: string | null;
+  html_body?: string | null;
+}): Promise<PolicyDecision> {
+  const domains = (
+    await db.select({ name: schema.domains.name }).from(schema.domains).where(eq(schema.domains.org_id, draft.org_id))
+  ).map((d) => d.name.toLowerCase());
+  return evaluatePolicy(draftActionContext(draft, domains));
+}
+
+/** Create the pending approval_request row for a held draft. Returns its id. */
+async function insertApprovalRequest(draft: DraftRow, decision: PolicyDecision): Promise<string> {
+  const reqId = `apr_${randomId().slice(0, 20)}`;
+  await db.insert(schema.approval_requests).values({
+    id: reqId,
+    org_id: draft.org_id,
+    policy_id: decision.matched_policy_id ?? null,
+    agent_id: draft.agent_id ?? null,
+    draft_id: draft.id,
+    action_type: "send",
+    payload: {
+      to: draft.to_addresses,
+      cc: draft.cc_addresses,
+      bcc: draft.bcc_addresses,
+      subject: draft.subject,
+      text: draft.text_body,
+      html: draft.html_body,
+    } as unknown as Record<string, unknown>,
+    status: "pending",
+  });
+  return reqId;
+}
+
+/** Transition an existing draft into pending_approval and create its approval request. */
+async function holdDraftForApproval(draft: DraftRow, decision: PolicyDecision): Promise<string> {
+  await db
+    .update(schema.drafts)
+    .set({ state: "pending_approval", send_at: null, send_status: null, created_by_policy_id: decision.matched_policy_id ?? null })
+    .where(eq(schema.drafts.id, draft.id));
+  return insertApprovalRequest(draft, decision);
+}
 
 const UpdateDraftSchema = z.object({
   to: z.array(z.string().email()).optional(),
@@ -84,6 +147,8 @@ approvals.get("/v1/drafts/:id", requireAuth(), requireScope("drafts:read"), asyn
 approvals.get("/v1/inboxes/:id/drafts", requireAuth(), requireHuman(), async (c) => {
   const p = c.get("principal")!;
   const inboxId = c.req.param("id");
+  // Enforces org + pod + inbox_ids isolation (same as sibling draft routes).
+  await loadInbox(inboxId, p);
   const state = c.req.query("state") ?? "pending_approval";
   const rows = await db
     .select()
@@ -124,6 +189,25 @@ approvals.post(
       if (sendAt.getTime() <= Date.now()) throw Errors.validation("send_at must be in the future");
     }
 
+    // A scheduled send is dispatched later by the worker sweep with no policy
+    // re-check, so gate it here: deny → 403, require_approval → hold (don't schedule).
+    let heldDecision: PolicyDecision | null = null;
+    if (sendAt) {
+      const decision = await draftPolicyDecision({
+        agent_id: p.agent_id ?? null,
+        inbox_id: inbox.id,
+        org_id: p.org_id,
+        to_addresses: body.to,
+        cc_addresses: body.cc ?? [],
+        bcc_addresses: body.bcc ?? [],
+        subject: body.subject,
+        text_body: body.text ?? null,
+        html_body: body.html ?? null,
+      });
+      if (decision.effect === "deny") throw Errors.forbidden(decision.reason ?? "Send denied by approval policy");
+      if (decision.effect === "require_approval") heldDecision = decision;
+    }
+
     const id = `draft_${randomId().slice(0, 20)}`;
     const [created] = await db
       .insert(schema.drafts)
@@ -138,11 +222,16 @@ approvals.post(
         subject: body.subject,
         text_body: body.text ?? null,
         html_body: body.html ?? null,
-        state: "draft",
-        send_at: sendAt,
-        send_status: sendAt ? "scheduled" : null,
+        state: heldDecision ? "pending_approval" : "draft",
+        send_at: heldDecision ? null : sendAt,
+        send_status: heldDecision ? null : sendAt ? "scheduled" : null,
+        created_by_policy_id: heldDecision?.matched_policy_id ?? null,
       })
       .returning();
+    if (heldDecision) {
+      const approval_request_id = await insertApprovalRequest(created!, heldDecision);
+      return c.json({ ...serializeDraft(created!), status: "pending_approval", approval_request_id }, 202);
+    }
     return c.json(serializeDraft(created!), 201);
   },
 );
@@ -163,14 +252,39 @@ approvals.patch(
     const body = c.req.valid("json");
 
     // Scheduling: reschedule (future date), or cancel (null).
-    let scheduleUpdate: { send_at?: Date | null; send_status?: "scheduled" | null } = {};
+    // Held drafts (pending_approval / rejected / expired / sent) must not be
+    // flipped into the scheduled-dispatch pipeline — that would bypass human approval.
+    let scheduleUpdate: { send_at?: Date | null; send_status?: "scheduled" | null; state?: "pending_approval"; created_by_policy_id?: string | null } = {};
+    let heldDecision: PolicyDecision | null = null;
     if (body.send_at !== undefined) {
       if (body.send_at === null) {
         scheduleUpdate = { send_at: null, send_status: null };
       } else {
+        if (draft.state !== "draft") {
+          throw Errors.conflict(`Cannot schedule a draft in state ${draft.state}`);
+        }
         const at = new Date(body.send_at);
         if (at.getTime() <= Date.now()) throw Errors.validation("send_at must be in the future");
-        scheduleUpdate = { send_at: at, send_status: "scheduled" };
+        // Gate the scheduled send on the approval policy (the worker sweep never
+        // re-checks). Evaluate against the post-patch recipients/subject/body.
+        const decision = await draftPolicyDecision({
+          agent_id: draft.agent_id ?? null,
+          inbox_id: draft.inbox_id,
+          org_id: draft.org_id,
+          to_addresses: body.to ?? draft.to_addresses,
+          cc_addresses: body.cc !== undefined ? body.cc ?? [] : draft.cc_addresses,
+          bcc_addresses: body.bcc !== undefined ? body.bcc ?? [] : draft.bcc_addresses,
+          subject: body.subject ?? draft.subject,
+          text_body: body.text ?? draft.text_body,
+          html_body: body.html ?? draft.html_body,
+        });
+        if (decision.effect === "deny") throw Errors.forbidden(decision.reason ?? "Send denied by approval policy");
+        if (decision.effect === "require_approval") {
+          heldDecision = decision;
+          scheduleUpdate = { send_at: null, send_status: null, state: "pending_approval", created_by_policy_id: decision.matched_policy_id ?? null };
+        } else {
+          scheduleUpdate = { send_at: at, send_status: "scheduled" };
+        }
       }
     }
 
@@ -187,6 +301,10 @@ approvals.patch(
       })
       .where(eq(schema.drafts.id, draftId))
       .returning();
+    if (heldDecision) {
+      const approval_request_id = await insertApprovalRequest(updated!, heldDecision);
+      return c.json({ ...serializeDraft(updated!), status: "pending_approval", approval_request_id }, 202);
+    }
     return c.json(serializeDraft(updated!));
   },
 );
@@ -203,7 +321,8 @@ approvals.delete("/v1/drafts/:id", requireAuth(), requireScope("drafts:create"),
   return c.json({ deleted: true, id: draftId });
 });
 
-// POST /v1/drafts/:id/send — send a saved draft immediately (bypass approval since agent chose to save first)
+// POST /v1/drafts/:id/send — send a saved draft immediately. Runs the approval
+// policy first: a saved-draft send is still a send and must not bypass approval.
 approvals.post("/v1/drafts/:id/send", requireAuth(), requireScope("drafts:create"), async (c) => {
   const p = c.get("principal")!;
   const draftId = c.req.param("id");
@@ -212,6 +331,17 @@ approvals.post("/v1/drafts/:id/send", requireAuth(), requireScope("drafts:create
   if (!draft) throw Errors.notFound("Draft not found");
   await checkInboxAccess(p, draft.org_id, draft.inbox_id);
   if (draft.state !== "draft") throw Errors.validation("Only saved drafts can be sent directly");
+
+  // Approval gate — same policy as a direct send. Closes the save-then-send bypass.
+  const decision = await draftPolicyDecision(draft);
+  if (decision.effect === "deny") {
+    throw Errors.forbidden(decision.reason ?? "Send denied by approval policy");
+  }
+  if (decision.effect === "require_approval") {
+    const approval_request_id = await holdDraftForApproval(draft, decision);
+    const held = (await db.select().from(schema.drafts).where(eq(schema.drafts.id, draftId)).limit(1))[0]!;
+    return c.json({ ...serializeDraft(held), status: "pending_approval", approval_request_id }, 202);
+  }
 
   const inbox = (await db.select().from(schema.inboxes).where(eq(schema.inboxes.id, draft.inbox_id)).limit(1))[0]!;
   const message = await createOutboundMessage({
@@ -238,6 +368,9 @@ approvals.post("/v1/drafts/:id/approve", requireAuth(), requireHuman(), async (c
   const p = c.get("principal")!;
   const draftId = c.req.param("id");
   const draft = await loadDraft(draftId, p);
+  if (!canApproveFor(p, draft.agent_id)) {
+    throw Errors.forbidden("Approver role required for this draft");
+  }
   if (draft.state !== "pending_approval") {
     throw Errors.conflict(`Draft is already ${draft.state}`);
   }
@@ -298,6 +431,7 @@ approvals.post("/v1/drafts/:id/approve", requireAuth(), requireHuman(), async (c
   await enqueue(QUEUES.webhooks, draftSentWebhook).catch(() => {});
   await publishEvent(makeEvent("draft.sent", draft.inbox_id, draft.org_id, draftSentWebhook.payload)).catch(() => {});
 
+  await auditFromPrincipal(p, "draft.approve", "draft", draft.id, { message_id: message.id });
   return c.json({ ...serializeMessage(message), approval: "approved_and_sent" }, 200);
 });
 
@@ -311,6 +445,9 @@ approvals.post(
     const p = c.get("principal")!;
     const draftId = c.req.param("id");
     const draft = await loadDraft(draftId, p);
+    if (!canApproveFor(p, draft.agent_id)) {
+      throw Errors.forbidden("Approver role required for this draft");
+    }
     if (draft.state !== "pending_approval") throw Errors.conflict(`Draft is already ${draft.state}`);
     const body = c.req.valid("json") ?? { reason: undefined };
 
@@ -333,6 +470,7 @@ approvals.post(
     await enqueue(QUEUES.webhooks, draftRejectedWebhook).catch(() => {});
     await publishEvent(makeEvent("draft.rejected", draft.inbox_id, draft.org_id, draftRejectedWebhook.payload)).catch(() => {});
 
+    await auditFromPrincipal(p, "draft.reject", "draft", draft.id, { reason: body?.reason ?? null });
     return c.json({ id: draft.id, state: "rejected" });
   },
 );
@@ -342,6 +480,9 @@ approvals.post("/v1/drafts/:id/edit", requireAuth(), requireHuman(), zValidator(
   const p = c.get("principal")!;
   const draftId = c.req.param("id");
   const draft = await loadDraft(draftId, p);
+  if (!canApproveFor(p, draft.agent_id)) {
+    throw Errors.forbidden("Approver role required for this draft");
+  }
   if (draft.state !== "pending_approval") throw Errors.conflict(`Draft is already ${draft.state}`);
   const body = c.req.valid("json");
 
@@ -357,6 +498,7 @@ approvals.post("/v1/drafts/:id/edit", requireAuth(), requireHuman(), zValidator(
     })
     .where(eq(schema.drafts.id, draft.id))
     .returning();
+  await auditFromPrincipal(p, "draft.edit", "draft", draft.id);
   return c.json(serializeDraft(updated!));
 });
 
@@ -397,9 +539,28 @@ const CreatePolicySchema = z.object({
   is_active: z.boolean().default(true),
 });
 
+/** Reject uncompilable subject_matches regexes at policy write time. */
+function assertRulesRegexValid(rules: { conditions?: { field: string; value?: unknown }[] }[]) {
+  for (const rule of rules) {
+    for (const cond of rule.conditions ?? []) {
+      if (cond.field === "subject_matches") {
+        try {
+          // eslint-disable-next-line no-new
+          new RegExp(String(cond.value ?? ""));
+        } catch (e) {
+          throw Errors.validation(
+            `Invalid subject_matches regex: ${e instanceof Error ? e.message : String(e)}`,
+          );
+        }
+      }
+    }
+  }
+}
+
 approvals.post("/v1/policies", requireAuth(), requireHuman(), zValidator("json", CreatePolicySchema), async (c) => {
   const p = c.get("principal")!;
   const body = c.req.valid("json");
+  assertRulesRegexValid(body.rules);
   const id = `pol_${randomId().slice(0, 20)}`;
   const [created] = await db
     .insert(schema.approval_policies)
@@ -415,6 +576,7 @@ approvals.post("/v1/policies", requireAuth(), requireHuman(), zValidator("json",
       is_active: body.is_active,
     })
     .returning();
+  await auditFromPrincipal(p, "policy.create", "approval_policy", id, { name: body.name });
   return c.json(created, 201);
 });
 
@@ -422,6 +584,7 @@ approvals.patch("/v1/policies/:id", requireAuth(), requireHuman(), zValidator("j
   const p = c.get("principal")!;
   const id = c.req.param("id");
   const body = c.req.valid("json");
+  if (body.rules) assertRulesRegexValid(body.rules);
   const [updated] = await db
     .update(schema.approval_policies)
     .set({
@@ -435,6 +598,7 @@ approvals.patch("/v1/policies/:id", requireAuth(), requireHuman(), zValidator("j
     .where(and(eq(schema.approval_policies.id, id), eq(schema.approval_policies.org_id, p.org_id)))
     .returning();
   if (!updated) throw Errors.notFound("Policy not found");
+  await auditFromPrincipal(p, "policy.update", "approval_policy", id);
   return c.json(updated);
 });
 
@@ -444,6 +608,7 @@ approvals.delete("/v1/policies/:id", requireAuth(), requireHuman(), async (c) =>
   await db
     .delete(schema.approval_policies)
     .where(and(eq(schema.approval_policies.id, id), eq(schema.approval_policies.org_id, p.org_id)));
+  await auditFromPrincipal(p, "policy.delete", "approval_policy", id);
   return c.json({ deleted: true, id });
 });
 

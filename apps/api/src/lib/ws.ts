@@ -1,10 +1,11 @@
 import { WebSocketServer, WebSocket } from "ws";
 import type { Server } from "node:http";
-import { createHash } from "node:crypto";
 import { createRedis } from "@myronai/queue";
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 import { db, schema } from "@myronai/db";
 import { hashString } from "@myronai/config";
+import { computeVisibleInboxIds } from "./auth.js";
+import type { GlobalRole } from "@myronai/contracts";
 
 /**
  * WebSocket stream server. Authenticates via a short-lived signed ticket in
@@ -49,11 +50,20 @@ export function attachWebSocket(server: Server): WebSocketServer {
   return wss;
 }
 
-async function authorize(ws: WebSocket, apiKey: string | null, session: string | null): Promise<boolean> {
+/** Exported for unit tests. */
+export async function authorize(
+  _ws: WebSocket | null,
+  apiKey: string | null,
+  session: string | null,
+): Promise<boolean> {
   if (apiKey) {
     const keyHash = hashString(apiKey);
     const rows = await db.select().from(schema.api_keys).where(eq(schema.api_keys.key_hash, keyHash)).limit(1);
-    return !!rows[0] && !rows[0].revoked_at;
+    const row = rows[0];
+    if (!row || row.revoked_at) return false;
+    // Mirror HTTP resolveApiKey: reject expired keys.
+    if (row.expires_at && row.expires_at < new Date()) return false;
+    return true;
   }
   if (session) {
     const rows = await db.select().from(schema.sessions).where(eq(schema.sessions.token, session)).limit(1);
@@ -69,6 +79,33 @@ const DEFAULT_EXCLUDED = new Set([
   "message.received.unauthenticated",
 ]);
 
+/**
+ * Pure authorization decision for `subscribe(inbox:<id>)`. Enforced for EVERY
+ * principal — including admin/owner sessions and org-wide API keys whose
+ * `inboxIds` and `podInboxSet` are BOTH null — so a socket can never subscribe
+ * to an inbox in another org (cross-org live-mail leak).
+ *
+ * Fail closed: reject when the connection's org can't be resolved, when the
+ * inbox's org can't be resolved (unknown/missing inbox → `inboxOrgId` null),
+ * or when it doesn't match the connection's org. The `inboxIds` (restricted
+ * principal) and `podInboxSet` (pod-scoped principal) allow-lists are applied
+ * unchanged on top of the org boundary.
+ *
+ * Exported for unit tests (tests/src/ws-isolation.test.ts).
+ */
+export function canSubscribeInbox(
+  conn: { orgId: string | null; inboxIds: string[] | null; podInboxSet: Set<string> | null },
+  inbox: { inboxId: string; inboxOrgId: string | null | undefined; inboxPodId?: string | null },
+): boolean {
+  // Org boundary — applies to all principals. Fail closed on unknown org.
+  if (!conn.orgId || !inbox.inboxOrgId || inbox.inboxOrgId !== conn.orgId) return false;
+  // Restricted principal: only its explicit allow-list of inbox ids.
+  if (conn.inboxIds !== null && !conn.inboxIds.includes(inbox.inboxId)) return false;
+  // Pod-scoped principal: only inboxes within its pod.
+  if (conn.podInboxSet !== null && !conn.podInboxSet.has(inbox.inboxId)) return false;
+  return true;
+}
+
 function wireUp(ws: WebSocket, cred: { kind: "key" | "session"; value: string }, early: string[] = []) {
   // Per-connection Redis subscription for fan-out
   const sub = createRedis();
@@ -79,6 +116,28 @@ function wireUp(ws: WebSocket, cred: { kind: "key" | "session"; value: string },
   // null = all events (minus the default-excluded verdict events); otherwise an
   // explicit allow-list of event types the client subscribed to.
   let eventTypes: Set<string> | null = null;
+  // Cache the DB-resolved org/pod per inbox id so the org-boundary check on
+  // subscribe costs at most one lookup per distinct inbox on this connection.
+  // `null` = looked up and does not exist (fail closed).
+  const inboxMeta = new Map<string, { orgId: string; podId: string | null } | null>();
+
+  async function resolveInbox(inboxId: string): Promise<{ orgId: string; podId: string | null } | null> {
+    if (inboxMeta.has(inboxId)) return inboxMeta.get(inboxId)!;
+    let meta: { orgId: string; podId: string | null } | null = null;
+    try {
+      const rows = await db
+        .select({ org_id: schema.inboxes.org_id, pod_id: schema.inboxes.pod_id })
+        .from(schema.inboxes)
+        .where(eq(schema.inboxes.id, inboxId))
+        .limit(1);
+      const row = rows[0];
+      if (row) meta = { orgId: row.org_id, podId: row.pod_id ?? null };
+    } catch {
+      meta = null; // fail closed on lookup error
+    }
+    inboxMeta.set(inboxId, meta);
+    return meta;
+  }
 
   async function handleMessage(raw: string) {
     try {
@@ -88,16 +147,33 @@ function wireUp(ws: WebSocket, cred: { kind: "key" | "session"; value: string },
           eventTypes = new Set(msg.event_types.map(String));
         }
         if (msg.inbox_id) {
-          // Verify access before subscribing (inbox_ids restriction + pod scope).
-          if (inboxIds !== null && !inboxIds.includes(msg.inbox_id)) {
-            ws.send(JSON.stringify({ type: "error", message: "not authorized for inbox" }));
+          const inboxId = String(msg.inbox_id);
+          // Enforce the org boundary for ALL principals (incl. admin/org-wide,
+          // where inboxIds and podInboxSet are both null), plus the inbox_ids
+          // restriction and pod scope. Resolve the inbox's org/pod first; a
+          // missing inbox resolves to null and fails closed.
+          const meta = await resolveInbox(inboxId);
+          const allowed = canSubscribeInbox(
+            { orgId, inboxIds, podInboxSet },
+            { inboxId, inboxOrgId: meta?.orgId ?? null, inboxPodId: meta?.podId ?? null },
+          );
+          if (!allowed) {
+            // Preserve the distinct pod message when a pod-scoped principal is
+            // otherwise in-org; everything else is a generic authorization fail.
+            const podMismatch =
+              podInboxSet !== null &&
+              !podInboxSet.has(inboxId) &&
+              meta?.orgId === orgId &&
+              (inboxIds === null || inboxIds.includes(inboxId));
+            ws.send(
+              JSON.stringify({
+                type: "error",
+                message: podMismatch ? "inbox belongs to a different pod" : "not authorized for inbox",
+              }),
+            );
             return;
           }
-          if (podInboxSet !== null && !podInboxSet.has(msg.inbox_id)) {
-            ws.send(JSON.stringify({ type: "error", message: "inbox belongs to a different pod" }));
-            return;
-          }
-          await sub.subscribe(`inbox:${msg.inbox_id}`);
+          await sub.subscribe(`inbox:${inboxId}`);
         }
         ws.send(JSON.stringify({ type: "subscribed", inbox_id: msg.inbox_id ?? null, event_types: msg.event_types ?? null }));
       }
@@ -113,10 +189,15 @@ function wireUp(ws: WebSocket, cred: { kind: "key" | "session"; value: string },
       const keyHash = hashString(cred.value);
       const rows = await db.select().from(schema.api_keys).where(eq(schema.api_keys.key_hash, keyHash)).limit(1);
       const k = rows[0];
-      inboxIds = k?.inbox_ids ?? null;
-      orgId = k?.org_id ?? null;
+      // Fail closed: expired keys must never subscribe (belt + authorize).
+      if (!k || k.revoked_at || (k.expires_at && k.expires_at < new Date())) {
+        ws.close(4001, "unauthorized");
+        return;
+      }
+      inboxIds = k.inbox_ids ?? null;
+      orgId = k.org_id ?? null;
       // Pod-scoped key: precompute its pod's inbox ids to filter the fan-out.
-      if (k?.pod_id && orgId) {
+      if (k.pod_id && orgId) {
         const podRows = await db
           .select({ id: schema.inboxes.id })
           .from(schema.inboxes)
@@ -130,7 +211,20 @@ function wireUp(ws: WebSocket, cred: { kind: "key" | "session"; value: string },
         .innerJoin(schema.users, eq(schema.sessions.userId, schema.users.id))
         .where(eq(schema.sessions.token, cred.value))
         .limit(1);
-      orgId = rows[0]?.user.org_id ?? null;
+      const user = rows[0]?.user;
+      orgId = user?.org_id ?? null;
+      if (!orgId || !user) {
+        // Fail closed: cannot resolve session → close rather than org-wide leak.
+        ws.close(4001, "unauthorized");
+        return;
+      }
+      const role = (user.role ?? "member") as GlobalRole;
+      try {
+        inboxIds = await computeVisibleInboxIds(orgId, user.id, role);
+      } catch {
+        ws.close(4001, "unauthorized");
+        return;
+      }
     }
     if (orgId) await sub.subscribe(`org:${orgId}`);
     for (const raw of early) await handleMessage(raw);
@@ -152,6 +246,12 @@ function wireUp(ws: WebSocket, cred: { kind: "key" | "session"; value: string },
     // Pod isolation: a pod-scoped connection only sees events for its pod's
     // inboxes (the org channel would otherwise leak every pod's events).
     if (podInboxSet !== null && (!evtInboxId || !podInboxSet.has(evtInboxId))) return;
+    // Session/member isolation: when inboxIds is a concrete set, filter org
+    // fan-out so members never see other inboxes' live events. Fail closed when
+    // the event has no inbox_id (cannot prove the member is allowed to see it).
+    if (inboxIds !== null) {
+      if (!evtInboxId || !inboxIds.includes(evtInboxId)) return;
+    }
     if (type) {
       if (eventTypes) {
         if (!eventTypes.has(type)) return;
@@ -166,3 +266,6 @@ function wireUp(ws: WebSocket, cred: { kind: "key" | "session"; value: string },
     sub.quit().catch(() => {});
   });
 }
+
+// Keep isNull available if schema queries need it later without unused-import noise.
+void isNull;

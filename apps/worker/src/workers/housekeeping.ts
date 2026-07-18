@@ -1,4 +1,4 @@
-import { and, eq, isNull, lt, or, isNotNull } from "drizzle-orm";
+import { and, eq, isNull, lt, or, isNotNull, inArray } from "drizzle-orm";
 import { Worker } from "bullmq";
 import { getDb, schema } from "@myronai/db";
 import { enqueue, QUEUES, type WebhookJob } from "@myronai/queue";
@@ -8,10 +8,10 @@ import { randomId } from "@myronai/config";
 /**
  * Dispatch scheduled drafts whose send_at has arrived. Builds an outbound
  * message from the draft and enqueues it, mirroring the API's saved-draft send
- * path (approval is not re-evaluated — scheduling a draft is an explicit send,
- * same as POST /v1/drafts/:id/send).
- * ponytail: no approval re-check on scheduled send; add a policy pass here if
- * orgs need scheduled sends gated.
+ * path. Approval is enforced at SCHEDULE time (the API's draft create/patch/send
+ * handlers run evaluatePolicy before a draft may enter send_status="scheduled"),
+ * so only policy-cleared, state="draft" drafts ever reach this sweep — it never
+ * needs to re-check policy. The state="draft" predicate below is the belt.
  */
 async function sweepScheduledDrafts(): Promise<{ sent: number; failed: number }> {
   const db = getDb();
@@ -19,10 +19,18 @@ async function sweepScheduledDrafts(): Promise<{ sent: number; failed: number }>
   let sent = 0;
   let failed = 0;
 
+  // Only dispatch unheld drafts (state="draft"). pending_approval / rejected /
+  // expired must never ride the scheduled-send path even if send_status was set.
   const due = await db
     .select()
     .from(schema.drafts)
-    .where(and(eq(schema.drafts.send_status, "scheduled"), lt(schema.drafts.send_at, now)));
+    .where(
+      and(
+        eq(schema.drafts.send_status, "scheduled"),
+        eq(schema.drafts.state, "draft"),
+        lt(schema.drafts.send_at, now),
+      ),
+    );
 
   for (const draft of due) {
     // Claim it (avoid double-dispatch across ticks).
@@ -120,12 +128,19 @@ async function sweepMessageRetention(): Promise<{ swept: number }> {
   for (const inbox of inboxes) {
     if (!inbox.retention_days) continue;
     const cutoff = new Date(now.getTime() - inbox.retention_days * 86_400_000);
-    // Delete threads (cascade removes messages) whose last_message_at is older than cutoff.
-    const deleted = await db
-      .delete(schema.threads)
-      .where(and(eq(schema.threads.inbox_id, inbox.id), lt(schema.threads.last_message_at, cutoff)))
-      .returning({ id: schema.threads.id });
-    swept += deleted.length;
+    // Collect due thread ids first so we can reap object storage before cascade.
+    const due = await db
+      .select({ id: schema.threads.id })
+      .from(schema.threads)
+      .where(and(eq(schema.threads.inbox_id, inbox.id), lt(schema.threads.last_message_at, cutoff)));
+    if (due.length > 0) {
+      await reapThreadStorage(due.map((t) => t.id));
+      const deleted = await db
+        .delete(schema.threads)
+        .where(and(eq(schema.threads.inbox_id, inbox.id), lt(schema.threads.last_message_at, cutoff)))
+        .returning({ id: schema.threads.id });
+      swept += deleted.length;
+    }
   }
 
   // 2. Org-wide default retention: read orgs.settings.retention.default_days.
@@ -141,15 +156,50 @@ async function sweepMessageRetention(): Promise<{ swept: number }> {
       .from(schema.inboxes)
       .where(and(eq(schema.inboxes.org_id, org.id), isNull(schema.inboxes.retention_days)));
     for (const inbox of orgInboxes) {
-      const deleted = await db
-        .delete(schema.threads)
-        .where(and(eq(schema.threads.inbox_id, inbox.id), lt(schema.threads.last_message_at, cutoff)))
-        .returning({ id: schema.threads.id });
-      swept += deleted.length;
+      const due = await db
+        .select({ id: schema.threads.id })
+        .from(schema.threads)
+        .where(and(eq(schema.threads.inbox_id, inbox.id), lt(schema.threads.last_message_at, cutoff)));
+      if (due.length > 0) {
+        await reapThreadStorage(due.map((t) => t.id));
+        const deleted = await db
+          .delete(schema.threads)
+          .where(and(eq(schema.threads.inbox_id, inbox.id), lt(schema.threads.last_message_at, cutoff)))
+          .returning({ id: schema.threads.id });
+        swept += deleted.length;
+      }
     }
   }
 
   return { swept };
+}
+
+/** Best-effort: delete raw EML + attachment blobs for messages in the given threads. */
+async function reapThreadStorage(threadIds: string[]): Promise<void> {
+  if (threadIds.length === 0) return;
+  try {
+    const { getStore } = await import("@myronai/storage");
+    const db = getDb();
+    const msgs = await db
+      .select({ id: schema.messages.id, raw_eml_ref: schema.messages.raw_eml_ref })
+      .from(schema.messages)
+      .where(inArray(schema.messages.thread_id, threadIds));
+    const msgIds = msgs.map((m) => m.id);
+    const atts =
+      msgIds.length > 0
+        ? await db
+            .select({ storage_key: schema.attachments.storage_key })
+            .from(schema.attachments)
+            .where(inArray(schema.attachments.message_id, msgIds))
+        : [];
+    const store = getStore();
+    const keys = [...msgs.map((m) => m.raw_eml_ref), ...atts.map((a) => a.storage_key)].filter(
+      (k): k is string => typeof k === "string" && k.length > 0,
+    );
+    await Promise.all(keys.map((k) => store.delete(k).catch(() => {})));
+  } catch (e) {
+    console.warn("[housekeeping] storage reap failed:", e instanceof Error ? e.message : e);
+  }
 }
 
 /**

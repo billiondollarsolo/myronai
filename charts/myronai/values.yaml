@@ -85,7 +85,7 @@ api:
     initialDelaySeconds: 10
     periodSeconds: 15
   readinessProbe:
-    httpGet: { path: /health, port: http }
+    httpGet: { path: /readyz, port: http }
     initialDelaySeconds: 5
     periodSeconds: 10
   autoscaling:
@@ -273,6 +273,11 @@ ingress:
       enabled: true
       # api owns its API prefixes; web takes everything else.
       path: /v1
+      pathType: Prefix
+    # better-auth / session (must be more specific than web "/")
+    api-auth:
+      enabled: true
+      path: /api
       pathType: Prefix
     internal:
       enabled: true

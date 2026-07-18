@@ -5,7 +5,12 @@ import { getStore } from "@myronai/storage";
 import { enqueue, QUEUES, type WebhookJob, type OutboundJob } from "@myronai/queue";
 import { sendWithChain } from "../providers/index.js";
 import type { OutboundMessage } from "../providers/types.js";
-import { publishEvent, makeEvent, snippet, recordUsage, recordEvent, isSuppressed, srs0Encode } from "@myronai/core";
+import { publishEvent, makeEvent, snippet, recordUsage, recordEvent, isSuppressed, srs0Encode, decryptSecret } from "@myronai/core";
+import {
+  shouldDedupeOutbound,
+  providerIdempotencyKey,
+  persistProviderAcceptThenSent,
+} from "./outbound-idempotency.js";
 
 /**
  * Outbound worker. Sends queued messages via the domain's configured provider.
@@ -32,6 +37,47 @@ export function startOutboundWorker(connection: import("@myronai/queue").RedisCo
       if (!msg) throw new Error(`message ${message_id} not found`);
       if (msg.direction !== "outbound") {
         throw new Error(`message ${message_id} is not outbound (dir=${msg.direction})`);
+      }
+      // Idempotency latch: already-sent OR prior provider-accept (phase-1 write
+      // completed before crash) — never re-call the provider.
+      if (shouldDedupeOutbound(msg)) {
+        const provider = (msg.headers as Record<string, string> | null)?.["x-myronai-provider"];
+        // Bounce/complaint are real terminal feedback — leave them alone.
+        // "failed" after a latched accept is a false failure (side-effect crash);
+        // promote to sent so delivery state matches the provider.
+        if (msg.status === "bounced" || msg.status === "complained") {
+          return { status: msg.status, provider: provider ?? undefined, deduped: true };
+        }
+        if (msg.status !== "sent" && msg.status !== "delivered") {
+          await db
+            .update(schema.messages)
+            .set({ status: "sent" })
+            .where(eq(schema.messages.id, msg.id));
+        }
+        // Re-run post-accept side effects with stable jobIds so a crash after
+        // provider-accept but before webhooks still completes the pipeline
+        // without double-sending email.
+        const providerMessageId =
+          msg.provider_message_id ??
+          (msg.headers as Record<string, string> | null)?.["x-myronai-provider-id"] ??
+          undefined;
+        // Webhooks only (stable jobIds) — skip metering so a retry cannot double-count.
+        await emitOutboundSideEffects({
+          msg,
+          provider: provider ?? "unknown",
+          providerMessageId,
+          meter: false,
+        }).catch((e) => {
+          console.warn(
+            `[outbound] side effects on dedupe path for ${msg.id}:`,
+            e instanceof Error ? e.message : e,
+          );
+        });
+        return {
+          status: msg.status === "delivered" ? "delivered" : "sent",
+          provider: provider ?? undefined,
+          deduped: true,
+        };
       }
 
       const inboxRows = await db.select().from(schema.inboxes).where(eq(schema.inboxes.id, msg.inbox_id)).limit(1);
@@ -62,7 +108,9 @@ export function startOutboundWorker(connection: import("@myronai/queue").RedisCo
             ? {
                 domainName: domain.name,
                 keySelector: domain.dkim_selector,
-                privateKey: domain.dkim_private_key,
+                // Decrypt at-rest DKIM key for signing. Legacy plaintext keys
+                // (no gcmv1 prefix) pass through unchanged.
+                privateKey: decryptSecret(domain.dkim_private_key),
               }
             : undefined,
         attachments: await Promise.all(
@@ -148,78 +196,82 @@ export function startOutboundWorker(connection: import("@myronai/queue").RedisCo
       outbound.to = allowedRecipients;
 
       try {
+        const idemKey = providerIdempotencyKey(msg.id);
+        const claimHeaders = {
+          ...((msg.headers as Record<string, string> | null) ?? {}),
+          "x-myronai-send-attempt": String(job.attemptsMade + 1),
+          "x-myronai-idempotency-key": idemKey,
+        };
+        await db
+          .update(schema.messages)
+          .set({ headers: claimHeaders })
+          .where(and(eq(schema.messages.id, msg.id), eq(schema.messages.status, "queued")));
+
+        // Provider API Idempotency-Key (HTTP) — separate from MIME headers.
+        outbound.idempotencyKey = idemKey;
+
         // Send through the ordered provider chain (SEND_PROVIDERS), falling back
         // to the domain/default single provider when unset. `result.provider` is
         // the provider that actually delivered — persist it for observability.
         const result = await sendWithChain(outbound, domain.outbound_provider ?? undefined);
 
-        await db
-          .update(schema.messages)
-          .set({
-            status: "sent",
-            message_id_header: msg.message_id_header ?? result.providerMessageId,
-            headers: { ...msg.headers, "x-myronai-provider": result.provider, "x-myronai-provider-id": result.providerMessageId },
-          })
-          .where(eq(schema.messages.id, msg.id));
+        // Two-phase persist: phase-1 latches provider_message_id BEFORE status=sent
+        // so a crash mid-write still de-dupes on BullMQ retry.
+        await persistProviderAcceptThenSent({
+          messageId: msg.id,
+          provider: result.provider,
+          providerMessageId: result.providerMessageId,
+          messageIdHeader: msg.message_id_header,
+          baseHeaders: claimHeaders,
+          update: async (fields) => {
+            await db
+              .update(schema.messages)
+              .set(fields as Partial<typeof schema.messages.$inferInsert>)
+              .where(eq(schema.messages.id, msg.id));
+          },
+        });
 
         // If this originated from an approved draft, no further draft change needed
         // (the approvals route already set state=sent).
 
-        // Fire webhook + WS
-        const payload = {
-          message_id: msg.id,
-          thread_id: msg.thread_id,
-          from: msg.from_address,
-          to: msg.to_addresses,
-          subject: msg.subject,
-          snippet: snippet(msg.text_body ?? msg.html_body ?? "", 140),
+        await emitOutboundSideEffects({
+          msg,
           provider: result.provider,
-          provider_message_id: result.providerMessageId,
-        };
-        const webhookData: WebhookJob = {
-          org_id: msg.org_id,
-          inbox_id: msg.inbox_id,
-          event: "message.sent",
-          payload,
-        };
-        await enqueue(QUEUES.webhooks, webhookData);
-        await publishEvent(makeEvent("message.sent", msg.inbox_id, msg.org_id, payload));
-
-        // ── message.delivered (G9) ──
-        // Most providers confirm acceptance (not end-to-end delivery) synchronously;
-        // we treat provider acceptance as "delivered" — the standard approximation
-        // until a true DSN/MDN is received via the feedback loop.
-        const deliveredPayload = { ...payload };
-        const deliveredWebhook: WebhookJob = {
-          org_id: msg.org_id,
-          inbox_id: msg.inbox_id,
-          event: "message.delivered",
-          payload: deliveredPayload,
-        };
-        await enqueue(QUEUES.webhooks, deliveredWebhook).catch(() => {});
-        await publishEvent(makeEvent("message.delivered", msg.inbox_id, msg.org_id, deliveredPayload)).catch(() => {});
-
-        // High-volume event log (opt-in via org settings)
-        await recordEvent({
-          org_id: msg.org_id,
-          category: "message",
-          event_type: "message.sent",
-          actor_type: "system",
-          target_type: "message",
-          target_id: msg.id,
-          metadata: { from: msg.from_address, to: msg.to_addresses, subject: msg.subject },
-        }).catch(() => {});
-
-        // Metering: count sent messages for quota
-        await recordUsage(msg.org_id, "message_sent").catch(() => {});
+          providerMessageId: result.providerMessageId,
+          meter: true,
+        });
 
         console.log(`[outbound] sent ${msg.id} via ${result.provider} (provider id ${result.providerMessageId})`);
         return { status: "sent", provider: result.provider };
       } catch (err) {
         const reason = err instanceof Error ? err.message : String(err);
+        // Re-read: if provider already accepted (phase-1/2 latch), never stamp
+        // status=failed over a successful delivery or wipe provider-id headers.
+        const again = (
+          await db.select().from(schema.messages).where(eq(schema.messages.id, message_id)).limit(1)
+        )[0];
+        if (again && shouldDedupeOutbound(again)) {
+          if (again.status !== "sent" && again.status !== "delivered" && again.status !== "bounced" && again.status !== "complained") {
+            await db
+              .update(schema.messages)
+              .set({ status: "sent" })
+              .where(eq(schema.messages.id, msg.id));
+          }
+          // Side-effect failure only — rethrow so BullMQ can retry webhooks etc.
+          if (job.attemptsMade < 5) throw err;
+          console.error(`[outbound] post-accept side effects failed ${msg.id}: ${reason}`, err);
+          return { status: "sent", provider: (again.headers as Record<string, string> | null)?.["x-myronai-provider"], partial: true };
+        }
+
         await db
           .update(schema.messages)
-          .set({ status: "failed", headers: { ...msg.headers, "x-myronai-error": reason } })
+          .set({
+            status: "failed",
+            headers: {
+              ...((again?.headers as Record<string, string> | null) ?? msg.headers ?? {}),
+              "x-myronai-error": reason,
+            },
+          })
           .where(eq(schema.messages.id, msg.id));
 
         // Retry with exponential backoff: up to 5 attempts
@@ -235,4 +287,87 @@ export function startOutboundWorker(connection: import("@myronai/queue").RedisCo
       concurrency: 8,
     },
   );
+}
+
+/**
+ * Post-accept fan-out: webhooks + WS + optional metering.
+ * Stable BullMQ jobIds make retries idempotent (no double fan-out / storm).
+ * Duplicate jobId is treated as success (already enqueued on a prior attempt).
+ */
+async function emitOutboundSideEffects(opts: {
+  msg: {
+    id: string;
+    org_id: string;
+    inbox_id: string;
+    thread_id: string;
+    from_address: string;
+    to_addresses: string[];
+    subject: string;
+    text_body: string | null;
+    html_body: string | null;
+  };
+  provider: string;
+  providerMessageId?: string | null;
+  /** When false (dedupe/retry path), skip usage + event log to avoid double-count. */
+  meter: boolean;
+}): Promise<void> {
+  const { msg, provider, providerMessageId, meter } = opts;
+  const payload = {
+    message_id: msg.id,
+    thread_id: msg.thread_id,
+    from: msg.from_address,
+    to: msg.to_addresses,
+    subject: msg.subject,
+    snippet: snippet(msg.text_body ?? msg.html_body ?? "", 140),
+    provider,
+    provider_message_id: providerMessageId,
+  };
+  const sentJob: WebhookJob = {
+    org_id: msg.org_id,
+    inbox_id: msg.inbox_id,
+    event: "message.sent",
+    payload,
+    event_id: `outbound_sent_${msg.id}`,
+  };
+  await enqueueOnce(QUEUES.webhooks, sentJob, `wh:message.sent:${msg.id}`);
+  await publishEvent(makeEvent("message.sent", msg.inbox_id, msg.org_id, payload)).catch(() => {});
+
+  const deliveredJob: WebhookJob = {
+    org_id: msg.org_id,
+    inbox_id: msg.inbox_id,
+    event: "message.delivered",
+    payload: { ...payload },
+    event_id: `outbound_delivered_${msg.id}`,
+  };
+  await enqueueOnce(QUEUES.webhooks, deliveredJob, `wh:message.delivered:${msg.id}`);
+  await publishEvent(makeEvent("message.delivered", msg.inbox_id, msg.org_id, { ...payload })).catch(() => {});
+
+  if (meter) {
+    await recordEvent({
+      org_id: msg.org_id,
+      category: "message",
+      event_type: "message.sent",
+      actor_type: "system",
+      target_type: "message",
+      target_id: msg.id,
+      metadata: { from: msg.from_address, to: msg.to_addresses, subject: msg.subject },
+    }).catch(() => {});
+
+    await recordUsage(msg.org_id, "message_sent").catch(() => {});
+  }
+}
+
+/** enqueue with jobId; ignore BullMQ "job id already exists" on retry. */
+async function enqueueOnce(
+  queue: typeof QUEUES.webhooks,
+  data: WebhookJob,
+  jobId: string,
+): Promise<void> {
+  try {
+    await enqueue(queue, data, { jobId });
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (/already exists|JobId|custom id|duplicat/i.test(msg)) return;
+    throw e;
+  }
 }

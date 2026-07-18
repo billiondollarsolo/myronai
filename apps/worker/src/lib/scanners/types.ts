@@ -27,5 +27,13 @@ export interface ScanContext {
  */
 export interface Scanner {
   readonly name: string;
+  /**
+   * When true, this scanner's failure is dangerous to fail-open (e.g. a virus
+   * scanner): under SPAM_SCANNER_FAIL_CLOSED its throw becomes a reject rather
+   * than delivering unscanned mail. Optional/back-compat — when omitted, the
+   * verdict layer falls back to the historical clamav/virus name match, so a
+   * future reject-class scanner isn't silently fail-open.
+   */
+  readonly rejectClass?: boolean;
   scan(ctx: ScanContext): Promise<ScanResult>;
 }

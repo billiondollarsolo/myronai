@@ -1,14 +1,15 @@
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { Worker, type Job } from "bullmq";
 import { simpleParser } from "mailparser";
 import { getDb, schema } from "@myronai/db";
 import { getStore } from "@myronai/storage";
 import { enqueue, QUEUES, type WebhookJob, type OutboundJob } from "@myronai/queue";
-import { randomId } from "@myronai/config";
+import { hashString, randomId } from "@myronai/config";
 import { resolveThread, extractCleanText, extractCleanHtml, snippet, touchThread, publishEvent, makeEvent, recordUsage, resolveInbox, expandGroup, recordEvent, parseDmarcReport, evaluateList } from "@myronai/core";
 import { classifyInbound } from "../lib/verdict.js";
 import { extractAttachmentText } from "../lib/attachment-text.js";
 import type { AddressObject } from "mailparser";
+import { syntheticMessageId, needsSideEffects } from "./ingest-dedup.js";
 
 /** Normalize mailparser's AddressObject | AddressObject[] into plain address strings. */
 function addrList(input: AddressObject | AddressObject[] | undefined): string[] {
@@ -16,6 +17,7 @@ function addrList(input: AddressObject | AddressObject[] | undefined): string[] 
   const arr = Array.isArray(input) ? input : [input];
   return arr.flatMap((a) => a.value?.map((v) => v.address ?? "") ?? []).filter(Boolean);
 }
+
 
 /**
  * DMARC aggregate (rua) reports are mailed to the domain's rua= address as a
@@ -244,7 +246,19 @@ export function startIngestWorker(connection: import("@myronai/queue").RedisConn
           ? parsed.references
           : [parsed.references]
         : [];
-      const messageIdHeader = parsed.messageId ?? null;
+      // Headerless mail has no Message-ID, so the dedup index (which requires a
+      // non-empty header) could not catch its redeliveries. Synthesize a stable,
+      // deterministic id from the raw EML (byte-identical across retries) so
+      // headerless mail is de-duped too. Never null.
+      const messageIdHeader =
+        parsed.messageId ??
+        syntheticMessageId({
+          raw: Buffer.from(buf),
+          from,
+          subject: parsed.subject,
+          date: parsed.date,
+          body: parsed.text ?? (parsed.html || null),
+        });
 
       const { thread_id, created: threadCreated } = await resolveThread({
         inbox_id: inbox.id,
@@ -256,7 +270,7 @@ export function startIngestWorker(connection: import("@myronai/queue").RedisConn
       });
 
       const id = `msg_${randomId().slice(0, 20)}`;
-      const [created] = await db
+      const inserted = await db
         .insert(schema.messages)
         .values({
           id,
@@ -284,76 +298,143 @@ export function startIngestWorker(connection: import("@myronai/queue").RedisConn
             parsed.headers ? [...parsed.headers.keys()].map((k) => [k, parsed.headers?.get(k) ?? ""]) : [],
           ) as Record<string, string>,
         })
+        .onConflictDoNothing()
         .returning();
+      // ── At-least-once side-effect latch ──────────────────────────────────
+      // The dedup index (inbox_id, message_id_header, direction) makes the insert
+      // a no-op on redelivery. But forwards / webhooks / metering run AFTER this
+      // commit, so a crash in between would lose them forever if we just returned
+      // "duplicate". Instead, on conflict we load the existing row and — when its
+      // side_effects_done latch is still false — re-run the (idempotent) downstream
+      // against the ORIGINAL row before marking it done.
+      const created = inserted[0];
+      // The row + thread + verdict the downstream operates on. For a fresh insert
+      // these are this attempt's values; on recovery they come from the pre-existing
+      // row (whose id differs from this attempt's freshly-generated `id`).
+      let targetMessageId = id;
+      let targetThreadId = thread_id;
+      let effectiveVerdict = verdict;
+      if (!created) {
+        const existing = (
+          await db
+            .select({
+              id: schema.messages.id,
+              thread_id: schema.messages.thread_id,
+              verdict: schema.messages.verdict,
+              side_effects_done: schema.messages.side_effects_done,
+            })
+            .from(schema.messages)
+            .where(
+              and(
+                eq(schema.messages.inbox_id, inbox.id),
+                eq(schema.messages.message_id_header, messageIdHeader),
+                eq(schema.messages.direction, "inbound"),
+              ),
+            )
+            .limit(1)
+        )[0];
+        // Already fully processed (or unlocatable) → truly a duplicate; stop here.
+        if (!existing || !needsSideEffects(existing)) {
+          return { status: "duplicate", message_id_header: messageIdHeader };
+        }
+        // Recover the lost downstream for the original row. Skip the first-time-only
+        // writes below (verdict label, attachments, touchThread) — those belong to
+        // the original insert; re-running only the idempotent downstream.
+        targetMessageId = existing.id;
+        targetThreadId = existing.thread_id;
+        effectiveVerdict = existing.verdict;
+      }
 
       // Tag the thread with the verdict as a system label so list/search can
       // segregate it (excluded from default results unless include_* is set).
-      if (verdict) {
+      // First-time-only: the original insert already did this on the recovery path.
+      if (created && verdict) {
         await db
           .update(schema.threads)
           .set({ labels: sql`(SELECT ARRAY(SELECT DISTINCT unnest(${schema.threads.labels} || ARRAY[${verdict}]::text[])))` })
           .where(eq(schema.threads.id, thread_id));
       }
 
-      // Persist attachments. Each attachment is isolated in its own try/catch so
-      // one bad attachment never fails the whole message ingest.
-      if (parsed.attachments?.length) {
-        for (const att of parsed.attachments) {
-          try {
-            // Sanitize the attacker-controlled filename before it becomes a
-            // storage path: strip any directory components so a crafted name
-            // like `../../../etc/cron.d/pwn` can't escape the storage root.
-            const safeName = (att.filename ?? "attachment").replace(/^.*[\\/]/, "").replace(/^\.+/, "") || "attachment";
-            const storageKey = `attachments/${id}/${safeName}`;
-            await getStore().put(storageKey, att.content, att.contentType);
-            // Extract searchable text from SAFE types only (text/plain, json,
-            // csv, markdown) under a size cap; binary/unknown/oversized → null.
-            const searchText = extractAttachmentText(att.contentType, att.content);
-            await db.insert(schema.attachments).values({
-              id: `att_${randomId().slice(0, 16)}`,
-              message_id: id,
-              filename: att.filename ?? "attachment",
-              content_type: att.contentType ?? "application/octet-stream",
-              size: att.size,
-              storage_key: storageKey,
-              cid: att.cid ?? null,
-              search_text: searchText,
-            });
-          } catch (e) {
-            console.error(
-              `[ingest] attachment persist failed for ${id} (${att.filename ?? "?"}):`,
-              e instanceof Error ? e.message : e,
-            );
+      // First-time-only persistence (attachments + thread touch). On the recovery
+      // path these already ran with the original insert, so re-doing them would
+      // duplicate blobs / rows — guard on `created`.
+      if (created) {
+        // Persist attachments. Each attachment is isolated in its own try/catch so
+        // one bad attachment never fails the whole message ingest.
+        if (parsed.attachments?.length) {
+          for (const att of parsed.attachments) {
+            try {
+              // Sanitize the attacker-controlled filename before it becomes a
+              // storage path: strip any directory components so a crafted name
+              // like `../../../etc/cron.d/pwn` can't escape the storage root.
+              const safeName = (att.filename ?? "attachment").replace(/^.*[\\/]/, "").replace(/^\.+/, "") || "attachment";
+              // Include attachment id in the key so same-named/unnamed parts
+              // never overwrite each other in object storage.
+              const attId = `att_${randomId().slice(0, 16)}`;
+              const storageKey = `attachments/${id}/${attId}/${safeName}`;
+              await getStore().put(storageKey, att.content, att.contentType);
+              // Extract searchable text from SAFE types only (text/plain, json,
+              // csv, markdown) under a size cap; binary/unknown/oversized → null.
+              const searchText = extractAttachmentText(att.contentType, att.content);
+              await db.insert(schema.attachments).values({
+                id: attId,
+                message_id: id,
+                filename: att.filename ?? "attachment",
+                content_type: att.contentType ?? "application/octet-stream",
+                size: att.size,
+                storage_key: storageKey,
+                cid: att.cid ?? null,
+                search_text: searchText,
+              });
+            } catch (e) {
+              console.error(
+                `[ingest] attachment persist failed for ${id} (${att.filename ?? "?"}):`,
+                e instanceof Error ? e.message : e,
+              );
+            }
           }
         }
+
+        await touchThread(thread_id, text);
       }
 
-      await touchThread(thread_id, text);
+      // ── Downstream side-effects (at-least-once) ─────────────────────────────
+      // Everything below runs on BOTH the fresh-insert path and the recovery
+      // path, so each step is made idempotent (deterministic ids / jobIds / stable
+      // event_ids) — re-running after a crash must never double-forward or
+      // double-deliver. All ids key off `targetMessageId` (the original row's id).
 
       // ── Thread events (G9): thread.created on new, thread.updated on activity ──
-      const threadEventPayload = { thread_id, subject, message_id: id };
+      const threadEventPayload = { thread_id: targetThreadId, subject, message_id: targetMessageId };
       const threadEvent = threadCreated ? "thread.created" : "thread.updated";
       const threadWebhook: WebhookJob = {
         org_id: inbox.org_id,
         inbox_id: inbox.id,
         event: threadEvent,
         payload: threadEventPayload,
+        // Stable event_id → the fan-out's per-subscriber jobId is stable too, so a
+        // re-run de-dupes at BullMQ instead of re-delivering.
+        event_id: `evt_thread_${targetMessageId}`,
       };
-      await enqueue(QUEUES.webhooks, threadWebhook).catch(() => {});
+      await enqueue(QUEUES.webhooks, threadWebhook, { jobId: `ingest-thread:${targetMessageId}` }).catch(() => {});
       await publishEvent(makeEvent(threadEvent, inbox.id, inbox.org_id, threadEventPayload)).catch(() => {});
 
       // Forwarding (if the inbox has forwarding_to configured)
       if (inbox.forwarding_to.length > 0) {
-        // Re-envelope as an outbound message to each forward target.
-        // We reuse the outbound queue; the outbound worker will send via the
-        // inbox domain's provider.
-        for (const fwd of inbox.forwarding_to) {
-          const fwdMsg = await db
+        // Re-envelope as an outbound message to each forward target. We reuse the
+        // outbound queue; the outbound worker sends via the inbox domain's provider.
+        for (let ti = 0; ti < inbox.forwarding_to.length; ti++) {
+          const fwd = inbox.forwarding_to[ti]!;
+          // Deterministic id keyed to (source message, target index): a retry
+          // re-inserts the SAME row (onConflictDoNothing → no-op) and enqueues the
+          // SAME jobId, so the provider is asked to send exactly once — never twice.
+          const fwdId = `msg_fwd_${targetMessageId}_${ti}`;
+          await db
             .insert(schema.messages)
             .values({
-              id: `msg_${randomId().slice(0, 20)}`,
+              id: fwdId,
               org_id: inbox.org_id,
-              thread_id,
+              thread_id: targetThreadId,
               inbox_id: inbox.id,
               from_address: inbox.email_address,
               to_addresses: [fwd],
@@ -364,33 +445,34 @@ export function startIngestWorker(connection: import("@myronai/queue").RedisConn
               extracted_html: html,
               direction: "outbound",
               status: "queued",
-              message_id_header: `<${randomId()}@myronai>`,
+              message_id_header: `<fwd-${targetMessageId}-${ti}@myronai>`,
             })
-            .returning();
-          const jobData: OutboundJob = { message_id: fwdMsg[0]!.id };
-          await enqueue(QUEUES.outbound, jobData, { jobId: `fwd:${fwdMsg[0]!.id}` });
+            .onConflictDoNothing();
+          const jobData: OutboundJob = { message_id: fwdId };
+          await enqueue(QUEUES.outbound, jobData, { jobId: `fwd:${fwdId}` });
         }
       }
 
       // Fire webhook + WS event. Verdict messages use a sub-event
       // (message.received.spam|blocked|unauthenticated); clean mail uses
       // message.received.
-      const receivedEvent = verdict ? `message.received.${verdict}` : "message.received";
+      const receivedEvent = effectiveVerdict ? `message.received.${effectiveVerdict}` : "message.received";
       const webhookData: WebhookJob = {
         org_id: inbox.org_id,
         inbox_id: inbox.id,
         event: receivedEvent,
         payload: {
-          message_id: id,
-          thread_id,
+          message_id: targetMessageId,
+          thread_id: targetThreadId,
           from,
           to: [toAddress],
           subject,
-          verdict,
+          verdict: effectiveVerdict,
           snippet: snippet(text ?? html ?? "", 140),
         },
+        event_id: `evt_recv_${targetMessageId}`,
       };
-      await enqueue(QUEUES.webhooks, webhookData);
+      await enqueue(QUEUES.webhooks, webhookData, { jobId: `ingest-recv:${targetMessageId}` });
 
       await publishEvent(
         makeEvent(receivedEvent as "message.received", inbox.id, inbox.org_id, webhookData.payload),
@@ -403,17 +485,27 @@ export function startIngestWorker(connection: import("@myronai/queue").RedisConn
         event_type: "message.received",
         actor_type: "system",
         target_type: "message",
-        target_id: id,
+        target_id: targetMessageId,
         metadata: { from, subject, inbox: inbox.email_address },
       }).catch(() => {});
 
-      // Generate an embedding for semantic search (no-op if no provider configured)
-      await enqueue("embeddings" as never, { message_id: id }).catch(() => {});
+      // Generate an embedding for semantic search (no-op if no provider configured).
+      // Deterministic jobId so a recovery re-run coalesces into the same job.
+      await enqueue("embeddings" as never, { message_id: targetMessageId }, { jobId: `embed:${targetMessageId}` }).catch(
+        () => {},
+      );
 
-      // Metering: count received messages for quota
+      // Metering: count received messages for quota. NOTE: recordUsage ids embed a
+      // timestamp+random suffix, so it is NOT idempotent. On the rare recovery path
+      // this may double-count one received message — an accepted trade per the audit
+      // (a metering over-count is tolerable; double-forwarding is not, which the
+      // deterministic forward ids above prevent).
       await recordUsage(inbox.org_id, "message_received").catch(() => {});
 
       // ── Group expansion: if this inbox is a group, forward copies to members ──
+      // Idempotent by construction: member copies carry the source message_id_header,
+      // so the (inbox_id, message_id_header, direction) unique index rejects a
+      // re-run's duplicate inserts (caught below) — no double member-copies.
       if (inbox.type === "group") {
         const { forwarded } = await expandGroup(inbox, inbox.org_id, {
           from,
@@ -430,8 +522,22 @@ export function startIngestWorker(connection: import("@myronai/queue").RedisConn
         }
       }
 
-      console.log(`[ingest] stored ${id} for ${toAddress} (thread ${thread_id})`);
-      return { status: "received", message_id: id, thread_id };
+      // Latch the side-effects as complete. A later retry that finds this row will
+      // now see side_effects_done=true and short-circuit as a true duplicate.
+      await db
+        .update(schema.messages)
+        .set({ side_effects_done: true })
+        .where(eq(schema.messages.id, targetMessageId));
+
+      console.log(
+        `[ingest] ${created ? "stored" : "recovered side-effects for"} ${targetMessageId} for ${toAddress} ` +
+          `(thread ${targetThreadId})`,
+      );
+      return {
+        status: created ? "received" : "duplicate_recovered",
+        message_id: targetMessageId,
+        thread_id: targetThreadId,
+      };
     },
     { connection, concurrency: 8 },
   );

@@ -5,10 +5,18 @@ import { CreateApiKeySchema, PatchApiKeySchema } from "@myronai/contracts";
 import { db, schema } from "@myronai/db";
 import { generateApiKey, randomId } from "@myronai/config";
 import { resolveScopes } from "@myronai/contracts";
-import { assertAdmin, requireAuth, requireHuman, requireScope, type AuthPrincipal } from "../lib/auth.js";
+import {
+  assertAdmin,
+  effectiveInboxIds,
+  requireAuth,
+  requireHuman,
+  requireRole,
+  requireScope,
+  type AuthPrincipal,
+} from "../lib/auth.js";
 import { Errors } from "../lib/errors.js";
 import { auditFromPrincipal } from "../lib/audit.js";
-import { lookupIdempotent, recordIdempotent } from "../lib/idempotency.js";
+import { beginIdempotent, recordIdempotent } from "../lib/idempotency.js";
 
 type Vars = { principal: AuthPrincipal };
 export const keys = new Hono<{ Variables: Vars }>();
@@ -44,6 +52,7 @@ keys.patch(
   "/v1/api_keys/:id",
   requireAuth(),
   requireHuman(),
+  requireRole("owner", "admin"),
   zValidator("json", PatchApiKeySchema),
   async (c) => {
     const p = c.get("principal")!;
@@ -64,7 +73,7 @@ keys.patch(
       .where(and(eq(schema.api_keys.id, id), eq(schema.api_keys.org_id, p.org_id), isNull(schema.api_keys.revoked_at)))
       .returning();
     if (!updated) throw Errors.notFound("API key not found");
-    auditFromPrincipal(p, "key.update", "api_key", id);
+    await auditFromPrincipal(p, "key.update", "api_key", id);
     return c.json({ updated: true, id });
   },
 );
@@ -74,6 +83,7 @@ keys.post(
   "/v1/api_keys",
   requireAuth(),
   requireHuman(),
+  requireRole("owner", "admin"),
   zValidator("json", CreateApiKeySchema),
   async (c) => {
     const p = c.get("principal")!;
@@ -82,18 +92,44 @@ keys.post(
     const idempKey = c.req.header("idempotency-key");
     if (idempKey) {
       // Idempotency note: returning a new secret twice is unsafe; block replay.
-      const prior = await lookupIdempotent(p, idempKey);
-      if (prior) return c.json(prior.body, prior.status as 200);
+      const gate = await beginIdempotent(p, idempKey, {
+        method: "POST",
+        path: c.req.path,
+        body,
+      });
+      if (gate.kind === "conflict") throw Errors.conflict("Idempotency-Key reused with a different request body");
+      if (gate.kind === "replay") return c.json(gate.body, gate.status as 200);
     }
 
     const { key, prefix, hash } = generateApiKey();
     const scopes = resolveScopes([...(body.scopes ?? []), ...(body.role ? [body.role as never] : [])]);
+
+    // Defense in depth: created key scopes must be ⊆ creator's scopes.
+    const creatorScopes = new Set(p.scopes);
+    for (const s of scopes) {
+      if (!creatorScopes.has(s as never)) {
+        throw Errors.forbidden(`Cannot grant scope not held by creator: ${s}`);
+      }
+    }
 
     // Pod-scoping: if a pod is named, it must belong to this org. The resulting
     // key can only see/create resources in that pod.
     if (body.pod_id) {
       const pod = (await db.select({ id: schema.pods.id }).from(schema.pods).where(and(eq(schema.pods.id, body.pod_id), eq(schema.pods.org_id, p.org_id))).limit(1))[0];
       if (!pod) throw Errors.validation("pod_id does not belong to this organization");
+    }
+
+    // inbox_ids must be a subset of the creator's effective reach when restricted.
+    if (body.inbox_ids && body.inbox_ids.length > 0) {
+      const allowed = await effectiveInboxIds(p);
+      if (allowed !== null) {
+        const allowedSet = new Set(allowed);
+        for (const id of body.inbox_ids) {
+          if (!allowedSet.has(id)) {
+            throw Errors.forbidden(`inbox_ids includes inbox outside creator reach: ${id}`);
+          }
+        }
+      }
     }
 
     const id = `key_${randomId().slice(0, 20)}`;
@@ -131,14 +167,22 @@ keys.post(
       created_at: new Date().toISOString(),
       key, // secret returned once
     };
-    if (idempKey) await recordIdempotent(p, idempKey, c.req.path, 201, { ...response, key: "[redacted-on-replay]" });
-    auditFromPrincipal(p, "key.create", "api_key", id, { name: body.name, role: body.role ?? null });
+    if (idempKey) {
+      await recordIdempotent(
+        p,
+        idempKey,
+        { method: "POST", path: c.req.path, body },
+        201,
+        { ...response, key: "[redacted-on-replay]" },
+      );
+    }
+    await auditFromPrincipal(p, "key.create", "api_key", id, { name: body.name, role: body.role ?? null });
     return c.json(response, 201);
   },
 );
 
 // DELETE /v1/api_keys/:id — revoke
-keys.delete("/v1/api_keys/:id", requireAuth(), requireHuman(), async (c) => {
+keys.delete("/v1/api_keys/:id", requireAuth(), requireHuman(), requireRole("owner", "admin"), async (c) => {
   const p = c.get("principal")!;
   const id = c.req.param("id");
   const [updated] = await db
@@ -147,7 +191,7 @@ keys.delete("/v1/api_keys/:id", requireAuth(), requireHuman(), async (c) => {
     .where(and(eq(schema.api_keys.id, id), eq(schema.api_keys.org_id, p.org_id)))
     .returning();
   if (!updated) throw Errors.notFound("API key not found");
-  auditFromPrincipal(p, "key.revoke", "api_key", id);
+  await auditFromPrincipal(p, "key.revoke", "api_key", id);
   return c.json({ revoked: true, id });
 });
 
@@ -156,7 +200,7 @@ keys.delete("/v1/api_keys/:id", requireAuth(), requireHuman(), async (c) => {
 // and returns the new key. The old key continues to work until the grace period expires.
 const GRACE_HOURS = Number(process.env.KEY_ROTATION_GRACE_HOURS ?? "24");
 
-keys.post("/v1/api_keys/:id/rotate", requireAuth(), requireHuman(), async (c) => {
+keys.post("/v1/api_keys/:id/rotate", requireAuth(), requireHuman(), requireRole("owner", "admin"), async (c) => {
   const p = c.get("principal")!;
   const oldId = c.req.param("id");
 
@@ -199,7 +243,7 @@ keys.post("/v1/api_keys/:id/rotate", requireAuth(), requireHuman(), async (c) =>
     .set({ expires_at: graceExpiresAt })
     .where(eq(schema.api_keys.id, oldId));
 
-  auditFromPrincipal(p, "key.rotate", "api_key", newId, { rotated_from: oldId, grace_hours: GRACE_HOURS });
+  await auditFromPrincipal(p, "key.rotate", "api_key", newId, { rotated_from: oldId, grace_hours: GRACE_HOURS });
 
   return c.json({
     id: newId,

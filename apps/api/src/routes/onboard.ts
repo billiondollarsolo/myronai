@@ -7,7 +7,7 @@ import { randomId, generateApiKey } from "@myronai/config";
 import { resolveScopes } from "@myronai/contracts";
 import { randomLocalPart, buildEmailAddress } from "@myronai/core";
 import { Errors } from "../lib/errors.js";
-import { lookupIdempotent, recordIdempotent } from "../lib/idempotency.js";
+import { beginIdempotent, recordIdempotent } from "../lib/idempotency.js";
 import { checkRateLimit } from "../lib/auth.js";
 
 /**
@@ -34,9 +34,15 @@ onboard.post("/v1/onboard", zValidator("json", OnboardSchema), async (c) => {
 
   // Rate limit by IP (5 onboards per minute per IP).
   const clientIp = c.req.header("x-forwarded-for")?.split(",")[0]?.trim() ?? c.req.header("x-real-ip") ?? "127.0.0.1";
-  const allowed = await checkRateLimit(`onboard:${clientIp}`, 5).catch(() => true);
-  if (!allowed) {
-    throw Errors.rateLimited("Onboarding rate limit exceeded (5/min). Try again shortly.");
+  const rl = await checkRateLimit(`onboard:${clientIp}`, 5).catch(() => ({
+    allowed: true,
+    retryAfterSeconds: 0,
+    count: 0,
+  }));
+  if (!rl.allowed) {
+    throw Errors.rateLimited("Onboarding rate limit exceeded (5/min). Try again shortly.", {
+      retryAfter: rl.retryAfterSeconds,
+    });
   }
 
   const body = c.req.valid("json");
@@ -44,8 +50,9 @@ onboard.post("/v1/onboard", zValidator("json", OnboardSchema), async (c) => {
   // Idempotency: re-calling with the same key rotates the API key, keeps the inbox.
   const idempKey = c.req.header("idempotency-key");
   if (idempKey) {
-    const prior = await lookupIdempotent({ id: "onboard", org_id: "onboard" } as never, idempKey);
-    if (prior) return c.json(prior.body, prior.status as 200);
+    const gate = await beginIdempotent({ id: `onboard:${clientIp}`, org_id: "onboard" } as never, idempKey, { method: "POST", path: c.req.path, body });
+    if (gate.kind === "conflict") throw Errors.conflict("Idempotency-Key reused with a different request");
+    if (gate.kind === "replay") return c.json(gate.body, gate.status as 200);
   }
 
   // Resolve the default org + domain.
@@ -152,7 +159,7 @@ onboard.post("/v1/onboard", zValidator("json", OnboardSchema), async (c) => {
   };
 
   if (idempKey) {
-    await recordIdempotent({ id: "onboard", org_id: "onboard" } as never, idempKey, c.req.path, 201, { ...response, api_key: "[redacted-on-replay]" });
+    await recordIdempotent({ id: `onboard:${clientIp}`, org_id: "onboard" } as never, idempKey, { method: "POST", path: c.req.path, body }, 201, { ...response, api_key: "[redacted-on-replay]" });
   }
 
   return c.json(response, 201);

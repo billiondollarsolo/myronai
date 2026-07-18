@@ -5,7 +5,78 @@ import { SCOPES, ROLE_PRESETS } from "./scopes.js";
 // ── primitives ──────────────────────────────────────────
 export const idSchema = z.string().min(1);
 export const emailSchema = z.string().email();
-export const emailListSchema = z.array(emailSchema).min(1);
+export const emailListSchema = z.array(emailSchema).min(1).max(100);
+
+/** Reject literal private/loopback/metadata IP hosts at write time (SSRF). */
+export const publicUrlSchema = z
+  .string()
+  .url()
+  .refine((raw) => {
+    try {
+      // Parse without relying on DOM lib `URL` (contracts tsconfig is bare).
+      const m = raw.match(/^(https?):\/\/([^/?#]+)/i);
+      if (!m) return false;
+      let host = (m[2] ?? "").toLowerCase();
+      // strip userinfo and port / brackets for IPv6
+      if (host.includes("@")) host = host.split("@").pop()!;
+      if (host.startsWith("[")) {
+        const end = host.indexOf("]");
+        host = end >= 0 ? host.slice(1, end) : host;
+      } else if (host.includes(":")) {
+        host = host.split(":")[0]!;
+      }
+      if (host === "localhost" || host.endsWith(".localhost") || host === "metadata.google.internal") return false;
+      // Unwrap IPv4-mapped IPv6 (dotted, hex, or expanded) → a.b.c.d for private checks.
+      // e.g. ::ffff:127.0.0.1, ::ffff:7f00:1, 0:0:0:0:0:ffff:10.0.0.1
+      let v4host: string | null = null;
+      {
+        const dotted =
+          host.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/) ??
+          host.match(/^(?:0:)*ffff:(\d{1,3}(?:\.\d{1,3}){3})$/);
+        if (dotted) v4host = dotted[1]!;
+        else {
+          const hex =
+            host.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/) ??
+            host.match(/^(?:0:)*ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+          if (hex) {
+            const hi = parseInt(hex[1]!, 16);
+            const lo = parseInt(hex[2]!, 16);
+            if (!Number.isNaN(hi) && !Number.isNaN(lo)) {
+              v4host = `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
+            }
+          }
+        }
+      }
+      const ipHost = v4host ?? host;
+      // IPv4 private / loopback / link-local / CGNAT
+      const ip = ipHost.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+      if (ip) {
+        const a = Number(ip[1]);
+        const b = Number(ip[2]);
+        if (a === 10 || a === 127 || a === 0) return false;
+        if (a === 169 && b === 254) return false;
+        if (a === 172 && b >= 16 && b <= 31) return false;
+        if (a === 192 && b === 168) return false;
+        if (a === 100 && b >= 64 && b <= 127) return false;
+        // Public IPv4 (or public mapped) is fine.
+        if (v4host) return true;
+      }
+      // IPv6 loopback / ULA / link-local — only apply prefix checks to IPv6
+      // literals (net-style), not hostnames like fcm.example.com / fd-cdn.example.com.
+      const isIpv6 =
+        host.includes(":") ||
+        /^[0-9a-f]{1,4}(:[0-9a-f]{0,4}){1,7}$/i.test(host) ||
+        host === "::1";
+      if (isIpv6) {
+        if (host === "::1" || host.startsWith("fc") || host.startsWith("fd") || host.startsWith("fe80")) {
+          return false;
+        }
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }, { message: "Webhook URL must not target private, loopback, or metadata addresses" });
 export const isoDateSchema = z.string().datetime({ offset: true });
 export const localPartSchema = z
   .string()
@@ -32,7 +103,7 @@ export const DomainSchema = z.object({
   org_id: idSchema,
   name: domainSchema,
   dkim_selector: z.string().default("myronai"),
-  dkim_private_key: z.string().nullable(),
+  // Private signing keys must never appear in API responses (see admin redactDomain).
   spf_ok: z.boolean().default(false),
   dkim_ok: z.boolean().default(false),
   dmarc_ok: z.boolean().default(false),
@@ -164,27 +235,28 @@ export const SendAttachmentSchema = z
   .refine((a) => !!a.data !== !!a.url, { message: "Provide exactly one of data or url" });
 export type SendAttachment = z.infer<typeof SendAttachmentSchema>;
 
+const MAX_BODY_CHARS = 2_000_000; // ~2MB text/html each
 export const SendMessageSchema = z.object({
   to: emailListSchema,
-  cc: z.array(emailSchema).optional(),
-  bcc: z.array(emailSchema).optional(),
-  subject: z.string().min(1),
-  text: z.string().optional(),
-  html: z.string().optional(),
+  cc: z.array(emailSchema).max(100).optional(),
+  bcc: z.array(emailSchema).max(100).optional(),
+  subject: z.string().min(1).max(998),
+  text: z.string().max(MAX_BODY_CHARS).optional(),
+  html: z.string().max(MAX_BODY_CHARS).optional(),
   from: z.string().email().optional(), // send-as: must be an alias of the sending inbox
   reply_to_message_id: idSchema.optional(),
-  attachments: z.array(SendAttachmentSchema).optional(),
+  attachments: z.array(SendAttachmentSchema).max(20).optional(),
 });
 export type SendMessage = z.infer<typeof SendMessageSchema>;
 
 // ── forward ─────────────────────────────────────────────────────────────
 export const ForwardMessageSchema = z.object({
   to: emailListSchema,
-  cc: z.array(emailSchema).optional(),
-  bcc: z.array(emailSchema).optional(),
-  text: z.string().optional(),
-  html: z.string().optional(),
-  attachments: z.array(SendAttachmentSchema).optional(),
+  cc: z.array(emailSchema).max(100).optional(),
+  bcc: z.array(emailSchema).max(100).optional(),
+  text: z.string().max(MAX_BODY_CHARS).optional(),
+  html: z.string().max(MAX_BODY_CHARS).optional(),
+  attachments: z.array(SendAttachmentSchema).max(20).optional(),
 });
 export type ForwardMessage = z.infer<typeof ForwardMessageSchema>;
 export const SearchMessagesSchema = z.object({
@@ -375,7 +447,7 @@ export const WebhookSchema = z.object({
 export type Webhook = z.infer<typeof WebhookSchema>;
 
 export const CreateWebhookSchema = z.object({
-  url: z.string().url(),
+  url: publicUrlSchema,
   events: z.array(z.enum(ALL_EVENTS)).min(1),
   // Optional inbox filter (≤20). Empty/omitted = all inboxes in the org.
   inbox_ids: z.array(idSchema).max(20).nullable().optional(),
@@ -383,7 +455,7 @@ export const CreateWebhookSchema = z.object({
 export type CreateWebhook = z.infer<typeof CreateWebhookSchema>;
 
 export const PatchWebhookSchema = z.object({
-  url: z.string().url().optional(),
+  url: publicUrlSchema.optional(),
   events: z.array(z.enum(ALL_EVENTS)).min(1).optional(),
   inbox_ids: z.array(idSchema).max(20).nullable().optional(),
   status: z.enum(["active", "disabled"]).optional(),

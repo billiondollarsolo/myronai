@@ -42,12 +42,18 @@ export class SendGridProvider implements IOutboundProvider {
       })),
     };
 
+    const reqHeaders: Record<string, string> = {
+      authorization: `Bearer ${this.apiKey}`,
+      "content-type": "application/json",
+    };
+    if (msg.idempotencyKey) {
+      // SendGrid: custom header works; also set Idempotency-Key for proxies.
+      reqHeaders["Idempotency-Key"] = msg.idempotencyKey;
+    }
+
     const res = await fetch("https://api.sendgrid.com/v3/mail/send", {
       method: "POST",
-      headers: {
-        authorization: `Bearer ${this.apiKey}`,
-        "content-type": "application/json",
-      },
+      headers: reqHeaders,
       body: JSON.stringify(body),
     });
 

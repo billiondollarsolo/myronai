@@ -6,9 +6,12 @@ import { SendMessageSchema, ForwardMessageSchema, SearchMessagesSchema, type Sen
 import { db, schema } from "@myronai/db";
 import { randomId } from "@myronai/config";
 import { checkInboxAccess, effectiveInboxIds, requireAuth, requireScope, type AuthPrincipal } from "../lib/auth.js";
+import { hasScope } from "@myronai/contracts";
 import { Errors } from "../lib/errors.js";
+import { parsePagination } from "../lib/http.js";
 import { getStore } from "@myronai/storage";
-import { lookupIdempotent, recordIdempotent } from "../lib/idempotency.js";
+import { beginIdempotent, recordIdempotent } from "../lib/idempotency.js";
+import { deleteStorageForMessages, deleteStorageForThreads } from "../lib/storage-gc.js";
 import { loadInbox } from "./inboxes.js";
 import { hybridSearch, embed, embeddingsEnabled, publishCentroidInvalidation } from "@myronai/core";
 import {
@@ -38,6 +41,27 @@ const ThreadUpdateSchema = z.object({
   set_labels: z.array(z.string()).optional(),
 });
 type ThreadUpdate = z.infer<typeof ThreadUpdateSchema>;
+
+/** Require write scopes for flag/label mutations (reader keys must 403). */
+function assertThreadWriteScopes(p: AuthPrincipal, body: ThreadUpdate) {
+  // Human sessions bypass scope lists (same as requireScope).
+  if (p.type === "user") return;
+  const flagKeys = ["starred", "archived", "trashed", "unread"] as const;
+  if (flagKeys.some((k) => body[k] !== undefined)) {
+    if (!hasScope(p.scopes, "messages:write")) {
+      throw Errors.forbidden("messages:write scope required to mutate thread flags");
+    }
+  }
+  const labelOps =
+    body.add_label !== undefined ||
+    body.remove_label !== undefined ||
+    body.add_labels !== undefined ||
+    body.remove_labels !== undefined ||
+    body.set_labels !== undefined;
+  if (labelOps && !hasScope(p.scopes, "labels:write")) {
+    throw Errors.forbidden("labels:write scope required to mutate thread labels");
+  }
+}
 
 /** Compute the next label set from add/remove (singular+plural) / set operations. */
 function computeThreadLabels(current: string[], body: ThreadUpdate): string[] | undefined {
@@ -121,8 +145,7 @@ messages.get(
     const inbox = await loadInbox(c.req.param("id"), p);
     await checkInboxAccess(p, inbox.org_id, inbox.id);
 
-    const limit = Number(c.req.query("limit") ?? 50);
-    const offset = Number(c.req.query("offset") ?? 0);
+    const { limit, offset } = parsePagination(c, { defLimit: 50, maxLimit: 100 });
     const folder = c.req.query("folder") ?? "inbox";
     const ascending = c.req.query("ascending") === "true";
 
@@ -246,6 +269,7 @@ messages.patch(
 
     const p = c.get("principal")!;
     await checkInboxAccess(p, thread.org_id, thread.inbox_id);
+    assertThreadWriteScopes(p, body);
 
     const nextLabels = computeThreadLabels(thread.labels, body);
     const [updated] = await db
@@ -293,6 +317,7 @@ messages.post(
   async (c) => {
     const p = c.get("principal")!;
     const body = c.req.valid("json");
+    assertThreadWriteScopes(p, body);
     const rows = await db
       .select()
       .from(schema.threads)
@@ -319,9 +344,10 @@ messages.get("/v1/messages/search", requireAuth(), requireScope("messages:search
   const p = c.get("principal")!;
   const q = c.req.query("q");
   if (!q) throw Errors.validation("Missing query param 'q'");
-  const limit = Number(c.req.query("limit") ?? 50);
-  const offset = Number(c.req.query("offset") ?? 0);
+  // Clamp to SearchMessagesSchema bounds (max 100) even when query is free-form.
+  const { limit, offset } = parsePagination(c, { defLimit: 50, maxLimit: 100 });
   const semantic = c.req.query("semantic") !== "false";
+  void SearchMessagesSchema; // wired via parsePagination clamp matching schema max
 
   let queryEmbedding: number[] | null = null;
   if (semantic && embeddingsEnabled()) {
@@ -528,7 +554,17 @@ messages.get("/v1/threads/:tid/attachments/:aid/download", requireAuth(), requir
   const thread = threadRows[0];
   if (!thread) throw Errors.notFound("Thread not found");
   await checkInboxAccess(p, thread.org_id, thread.inbox_id);
-  const rows = await db.select().from(schema.attachments).where(eq(schema.attachments.id, c.req.param("aid"))).limit(1);
+  // Constrain attachment to messages in this thread (prevents cross-tenant IDOR
+  // via an arbitrary att_ id on a thread the caller can see).
+  const msgIds = (
+    await db.select({ id: schema.messages.id }).from(schema.messages).where(eq(schema.messages.thread_id, tid))
+  ).map((m) => m.id);
+  if (!msgIds.length) throw Errors.notFound("Attachment not found");
+  const rows = await db
+    .select()
+    .from(schema.attachments)
+    .where(and(eq(schema.attachments.id, c.req.param("aid")), inArray(schema.attachments.message_id, msgIds)))
+    .limit(1);
   const att = rows[0];
   if (!att) throw Errors.notFound("Attachment not found");
   const buf = await getStore().get(att.storage_key);
@@ -557,8 +593,13 @@ messages.post(
 
     const idempKey = c.req.header("idempotency-key");
     if (idempKey) {
-      const prior = await lookupIdempotent(p, idempKey);
-      if (prior) return c.json(prior.body, prior.status as 200);
+      const gate = await beginIdempotent(p, idempKey, {
+        method: c.req.method,
+        path: c.req.path,
+        body: typeof body !== "undefined" ? body : undefined,
+      });
+      if (gate.kind === "conflict") throw Errors.conflict("Idempotency-Key reused with a different request");
+      if (gate.kind === "replay") return c.json(gate.body, gate.status as 200);
     }
 
     // Compose forwarded body — include original content if no explicit text/html given.
@@ -577,7 +618,7 @@ messages.post(
 
     const result = await sendOrQueue({ inbox, principal: p, body: sendBody, forwardOf: original });
     const status = "status" in result && result.status === "pending_approval" ? 202 : 201;
-    if (idempKey) await recordIdempotent(p, idempKey, c.req.path, status, result);
+    if (idempKey) await recordIdempotent(p, idempKey, { method: c.req.method, path: c.req.path, body: typeof body !== "undefined" ? body : undefined }, status, result);
     return c.json(result as Record<string, unknown>, status);
   },
 );
@@ -588,6 +629,8 @@ messages.post(
 messages.delete("/v1/messages/:id", requireAuth(), requireScope("messages:delete"), async (c) => {
   const p = c.get("principal")!;
   const msg = await loadMessageForPrincipal(c.req.param("id"), p);
+  // Reap object storage before the DB cascade drops the keys.
+  await deleteStorageForMessages([msg.id]);
   await db.delete(schema.messages).where(eq(schema.messages.id, msg.id));
   return c.json({ deleted: true, id: msg.id });
 });
@@ -601,6 +644,7 @@ messages.delete("/v1/threads/:id", requireAuth(), requireScope("messages:delete"
   await checkInboxAccess(p, thread.org_id, thread.inbox_id);
   const hard = c.req.query("hard") === "true";
   if (hard) {
+    await deleteStorageForThreads([thread.id]);
     await db.delete(schema.threads).where(eq(schema.threads.id, thread.id));
   } else {
     await db.update(schema.threads).set({ trashed: true }).where(eq(schema.threads.id, thread.id));
@@ -622,13 +666,18 @@ messages.post(
 
     const idempKey = c.req.header("idempotency-key");
     if (idempKey) {
-      const prior = await lookupIdempotent(p, idempKey);
-      if (prior) return c.json(prior.body, prior.status as 200);
+      const gate = await beginIdempotent(p, idempKey, {
+        method: c.req.method,
+        path: c.req.path,
+        body: typeof body !== "undefined" ? body : undefined,
+      });
+      if (gate.kind === "conflict") throw Errors.conflict("Idempotency-Key reused with a different request");
+      if (gate.kind === "replay") return c.json(gate.body, gate.status as 200);
     }
 
     const result = await sendOrQueue({ inbox, principal: p, body, replyToMessageId: body.reply_to_message_id });
     const status = "status" in result && result.status === "pending_approval" ? 202 : 201;
-    if (idempKey) await recordIdempotent(p, idempKey, c.req.path, status, result);
+    if (idempKey) await recordIdempotent(p, idempKey, { method: c.req.method, path: c.req.path, body: typeof body !== "undefined" ? body : undefined }, status, result);
     return c.json(result as Record<string, unknown>, status);
   },
 );
@@ -687,7 +736,7 @@ async function sendOrQueue(opts: {
     inbox_id: inbox.id,
     org_id: p.org_id,
     action_type: actionType,
-    recipients: [...body.to, ...(body.cc ?? [])],
+    recipients: [...body.to, ...(body.cc ?? []), ...(body.bcc ?? [])],
     subject: body.subject,
     has_attachment: hasAttachment,
     message_size: messageSize,
@@ -781,13 +830,18 @@ messages.post(
 
     const idempKey = c.req.header("idempotency-key");
     if (idempKey) {
-      const prior = await lookupIdempotent(p, idempKey);
-      if (prior) return c.json(prior.body, prior.status as 200);
+      const gate = await beginIdempotent(p, idempKey, {
+        method: c.req.method,
+        path: c.req.path,
+        body: typeof body !== "undefined" ? body : undefined,
+      });
+      if (gate.kind === "conflict") throw Errors.conflict("Idempotency-Key reused with a different request");
+      if (gate.kind === "replay") return c.json(gate.body, gate.status as 200);
     }
 
     const result = await sendOrQueue({ inbox, principal: p, body: effectiveBody, replyToMessageId: original.id });
     const status = "status" in result && result.status === "pending_approval" ? 202 : 201;
-    if (idempKey) await recordIdempotent(p, idempKey, c.req.path, status, result);
+    if (idempKey) await recordIdempotent(p, idempKey, { method: c.req.method, path: c.req.path, body: typeof body !== "undefined" ? body : undefined }, status, result);
     return c.json(result as Record<string, unknown>, status);
   },
 );
@@ -835,8 +889,13 @@ messages.post(
 
     const idempKey = c.req.header("idempotency-key");
     if (idempKey) {
-      const prior = await lookupIdempotent(p, idempKey);
-      if (prior) return c.json(prior.body, prior.status as 200);
+      const gate = await beginIdempotent(p, idempKey, {
+        method: c.req.method,
+        path: c.req.path,
+        body: typeof body !== "undefined" ? body : undefined,
+      });
+      if (gate.kind === "conflict") throw Errors.conflict("Idempotency-Key reused with a different request");
+      if (gate.kind === "replay") return c.json(gate.body, gate.status as 200);
     }
 
     const result = await sendOrQueue({
@@ -847,7 +906,7 @@ messages.post(
       actionType: "reply_all",
     });
     const status = "status" in result && result.status === "pending_approval" ? 202 : 201;
-    if (idempKey) await recordIdempotent(p, idempKey, c.req.path, status, result);
+    if (idempKey) await recordIdempotent(p, idempKey, { method: c.req.method, path: c.req.path, body: typeof body !== "undefined" ? body : undefined }, status, result);
     return c.json(result as Record<string, unknown>, status);
   },
 );
@@ -936,10 +995,12 @@ export async function createOutboundMessage(opts: {
       } else {
         content = Buffer.from(att.data!, "base64");
       }
-      const storageKey = `attachments/${id}/${att.filename}`;
+      const attId = `att_${randomId().slice(0, 16)}`;
+      // Include attachment id so same-named parts never collide in storage.
+      const storageKey = `attachments/${id}/${attId}/${att.filename}`;
       await store.put(storageKey, content, contentType);
       await db.insert(schema.attachments).values({
-        id: `att_${randomId().slice(0, 16)}`,
+        id: attId,
         message_id: id,
         filename: att.filename,
         content_type: contentType,

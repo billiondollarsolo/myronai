@@ -11,6 +11,45 @@ import { Errors } from "../lib/errors.js";
 type Vars = { principal: AuthPrincipal };
 export const webhooks = new Hono<{ Variables: Vars }>();
 
+/**
+ * Build a per-webhook redeliver job (never whole-org fan-out).
+ * Exported for unit tests — assert webhook_id is set and payload is unwrapped.
+ */
+export function buildRedeliverJob(opts: {
+  orgId: string;
+  webhookId: string;
+  deliveryId: string;
+  event: string;
+  payload: unknown;
+}): {
+  org_id: string;
+  inbox_id: null;
+  event: string;
+  payload: Record<string, unknown>;
+  webhook_id: string;
+  event_id: string;
+  manual_delivery_id: string;
+} {
+  const stored = opts.payload as Record<string, unknown> | null;
+  const inner =
+    stored && typeof stored === "object" && "data" in stored && stored.data && typeof stored.data === "object"
+      ? (stored.data as Record<string, unknown>)
+      : ((stored as Record<string, unknown>) ?? {});
+  const eventId =
+    stored && typeof stored === "object" && typeof stored.event_id === "string"
+      ? stored.event_id
+      : `redeliver_${opts.deliveryId}`;
+  return {
+    org_id: opts.orgId,
+    inbox_id: null,
+    event: opts.event,
+    payload: inner,
+    webhook_id: opts.webhookId,
+    event_id: eventId,
+    manual_delivery_id: opts.deliveryId,
+  };
+}
+
 webhooks.get("/v1/webhooks", requireAuth(), requireScope("webhooks:manage"), async (c) => {
   const p = c.get("principal")!;
   const rows = await db
@@ -116,14 +155,16 @@ webhooks.post("/v1/webhooks/:id/deliveries/:deliveryId/redeliver", requireAuth()
       .limit(1)
   )[0];
   if (!delivery) throw Errors.notFound("Delivery not found");
-  await enqueue(QUEUES.webhooks, {
-    org_id: wh.org_id,
-    inbox_id: null,
+  // Replay against THIS webhook only (not whole-org fan-out).
+  const job = buildRedeliverJob({
+    orgId: wh.org_id,
+    webhookId: wh.id,
+    deliveryId,
     event: delivery.event,
-    payload: delivery.payload as Record<string, unknown>,
-    manual_delivery_id: deliveryId,
+    payload: delivery.payload,
   });
-  return c.json({ queued: true, delivery_id: deliveryId });
+  await enqueue(QUEUES.webhooks, job);
+  return c.json({ queued: true, delivery_id: deliveryId, webhook_id: wh.id });
 });
 
 // Delivery log for a webhook

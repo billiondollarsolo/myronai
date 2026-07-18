@@ -146,7 +146,7 @@ users.patch(
       .where(and(eq(schema.users.id, id), eq(schema.users.org_id, p.org_id)))
       .returning({ id: schema.users.id, email: schema.users.email, role: schema.users.role, name: schema.users.name });
     if (!updated) throw Errors.notFound("User not found");
-    auditFromPrincipal(p, "user.role_change", "user", id, { role: body.role });
+    await auditFromPrincipal(p, "user.role_change", "user", id, { role: body.role });
     return c.json(updated);
   },
 );
@@ -228,7 +228,7 @@ users.delete("/v1/admin/users/:id", requireAuth(), requireRole("owner"), async (
 
   // Also revoke their sessions
   await db.delete(schema.sessions).where(eq(schema.sessions.userId, id)).catch(() => {});
-  auditFromPrincipal(p, "user.delete", "user", id);
+  await auditFromPrincipal(p, "user.delete", "user", id);
   return c.json({ deleted: true, id });
 });
 

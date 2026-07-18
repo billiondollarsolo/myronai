@@ -41,6 +41,15 @@ spec:
                 port:
                   number: {{ .Values.api.service.port }}
           {{- end }}
+          {{- if and .Values.api.enabled (index $paths "api-auth") (index $paths "api-auth" "enabled") }}
+          - path: {{ index $paths "api-auth" "path" }}
+            pathType: {{ index $paths "api-auth" "pathType" }}
+            backend:
+              service:
+                name: {{ $apiSvc }}
+                port:
+                  number: {{ .Values.api.service.port }}
+          {{- end }}
           {{- if and .Values.api.enabled $paths.internal.enabled }}
           - path: {{ $paths.internal.path }}
             pathType: {{ $paths.internal.pathType }}

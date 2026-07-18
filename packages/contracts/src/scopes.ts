@@ -23,6 +23,7 @@ export const SCOPES = [
 
   // Messages
   "messages:read",
+  "messages:write", // flag mutations (star/archive/trash/unread) — not send
   "messages:send",
   "messages:reply",
   "messages:forward",
@@ -79,11 +80,13 @@ export const ROLE_PRESETS = {
   sender: [
     "inbox:read",
     "messages:read",
+    "messages:write",
     "messages:send",
     "messages:reply",
     "messages:forward",
     "messages:search",
     "labels:read",
+    "labels:write",
     "attachments:read",
     "drafts:read",
     "stream:read",
@@ -92,6 +95,7 @@ export const ROLE_PRESETS = {
   agent: [
     "inbox:read",
     "messages:read",
+    "messages:write",
     // NOTE: messages:send intentionally omitted -> routed through approvals
     "messages:reply",
     "messages:forward",

@@ -6,6 +6,7 @@ import { db, schema } from "@myronai/db";
 import { randomId } from "@myronai/config";
 import { requireAuth, requireScope, type AuthPrincipal } from "../lib/auth.js";
 import { Errors } from "../lib/errors.js";
+import { auditFromPrincipal } from "@myronai/core";
 
 type Vars = { principal: AuthPrincipal };
 export const pods = new Hono<{ Variables: Vars }>();
@@ -46,6 +47,7 @@ pods.post("/v1/pods", requireAuth(), requireScope("settings:manage"), zValidator
     .insert(schema.pods)
     .values({ id: `pod_${randomId().slice(0, 20)}`, org_id: p.org_id, name: body.name, key_prefix: body.key_prefix ?? null })
     .returning();
+  await auditFromPrincipal(p, "pod.create", "pod", created!.id, { name: body.name });
   return c.json(serialize(created!), 201);
 });
 
@@ -62,6 +64,15 @@ pods.get("/v1/pods/:id", requireAuth(), requireScope("settings:manage"), async (
 pods.delete("/v1/pods/:id", requireAuth(), requireScope("settings:manage"), async (c) => {
   const p = c.get("principal")!;
   assertOrgLevel(p);
-  await db.delete(schema.pods).where(and(eq(schema.pods.id, c.req.param("id")), eq(schema.pods.org_id, p.org_id)));
-  return c.json({ deleted: true, id: c.req.param("id") });
+  const id = c.req.param("id");
+  // Reap object storage for this pod's inboxes before cascade drops the keys.
+  const { deleteStorageForInboxes } = await import("../lib/storage-gc.js");
+  const podInboxes = await db
+    .select({ id: schema.inboxes.id })
+    .from(schema.inboxes)
+    .where(and(eq(schema.inboxes.pod_id, id), eq(schema.inboxes.org_id, p.org_id)));
+  await deleteStorageForInboxes(podInboxes.map((i) => i.id));
+  await db.delete(schema.pods).where(and(eq(schema.pods.id, id), eq(schema.pods.org_id, p.org_id)));
+  await auditFromPrincipal(p, "pod.delete", "pod", id);
+  return c.json({ deleted: true, id });
 });

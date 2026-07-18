@@ -59,6 +59,19 @@ groups.post(
     const p = c.get("principal")!;
     const body = c.req.valid("json");
 
+    // Domain must belong to caller's org (prevent cross-tenant address bind).
+    const domainRows = await db
+      .select()
+      .from(schema.domains)
+      .where(and(eq(schema.domains.id, body.domain_id), eq(schema.domains.org_id, p.org_id)))
+      .limit(1);
+    const domain = domainRows[0];
+    if (!domain) throw Errors.notFound("Domain not found");
+    const emailDomain = body.email_address.toLowerCase().split("@")[1];
+    if (emailDomain !== domain.name.toLowerCase()) {
+      throw Errors.validation(`email_address domain must match domain ${domain.name}`);
+    }
+
     // Check address uniqueness
     const existing = await db.select({ id: schema.inboxes.id }).from(schema.inboxes).where(eq(schema.inboxes.email_address, body.email_address.toLowerCase())).limit(1);
     if (existing[0]) throw Errors.conflict("Email address already in use");
@@ -132,7 +145,9 @@ groups.delete("/v1/admin/groups/:id", requireAuth(), requireRole("owner", "admin
   const [group] = await db.select().from(schema.mail_groups).where(and(eq(schema.mail_groups.id, id), eq(schema.mail_groups.org_id, p.org_id))).limit(1);
   if (!group) throw Errors.notFound("Group not found");
   // Delete the group (cascades to members). The mailbox + aliases are separate —
-  // delete the mailbox too.
+  // delete the mailbox too. Reap object storage before cascade drops the keys.
+  const { deleteStorageForInboxes } = await import("../lib/storage-gc.js");
+  await deleteStorageForInboxes([group.mailbox_id]);
   await db.delete(schema.mail_groups).where(eq(schema.mail_groups.id, id));
   await db.delete(schema.inboxes).where(eq(schema.inboxes.id, group.mailbox_id));
   return c.json({ deleted: true });
@@ -148,6 +163,13 @@ groups.post(
     const p = c.get("principal")!;
     const groupId = c.req.param("id");
     const body = c.req.valid("json");
+    // Cross-org isolation: group must belong to the caller's org.
+    const [group] = await db
+      .select()
+      .from(schema.mail_groups)
+      .where(and(eq(schema.mail_groups.id, groupId), eq(schema.mail_groups.org_id, p.org_id)))
+      .limit(1);
+    if (!group) throw Errors.notFound("Group not found");
     const [member] = await db.insert(schema.mail_group_members).values({
       id: `mgm_${randomId().slice(0, 20)}`,
       org_id: p.org_id,
@@ -161,8 +183,23 @@ groups.post(
 
 // DELETE /v1/admin/groups/:id/members/:userId
 groups.delete("/v1/admin/groups/:id/members/:userId", requireAuth(), requireRole("owner", "admin"), async (c) => {
+  const p = c.get("principal")!;
   const groupId = c.req.param("id");
   const userId = c.req.param("userId");
-  await db.delete(schema.mail_group_members).where(and(eq(schema.mail_group_members.group_id, groupId), eq(schema.mail_group_members.user_id, userId)));
+  const [group] = await db
+    .select()
+    .from(schema.mail_groups)
+    .where(and(eq(schema.mail_groups.id, groupId), eq(schema.mail_groups.org_id, p.org_id)))
+    .limit(1);
+  if (!group) throw Errors.notFound("Group not found");
+  await db
+    .delete(schema.mail_group_members)
+    .where(
+      and(
+        eq(schema.mail_group_members.group_id, groupId),
+        eq(schema.mail_group_members.user_id, userId),
+        eq(schema.mail_group_members.org_id, p.org_id),
+      ),
+    );
   return c.json({ deleted: true });
 });

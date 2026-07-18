@@ -142,17 +142,12 @@ function thresholds(): { threshold: number; minSamples: number; cacheTtlMs: numb
  * Fetch up to CENTROID_SAMPLE_CEIL most-recent embeddings for one class (spam
  * or ham) in an org.
  *
- * Baseline signal: a message is "spam" when messages.verdict = 'spam' OR its
- * thread carries the 'spam' label; everything else is "ham".
- *
- * Phase 6 human feedback OVERRIDES the baseline. `hf` is the latest human
- * spam_feedback label for the message's thread:
- *   - hf = 'spam'  → force this thread's messages into the SPAM class
- *   - hf = 'ham'   → force them into the HAM class (a strong not-spam signal),
- *                    even if verdict/label still say spam (the human corrected it)
- * When there's no human feedback (hf IS NULL) we fall back to the baseline.
+ * Spam class trains ONLY on human spam_feedback (source='human'). Auto-applied
+ * verdict/thread labels from flag scanners are ignored so the centroid cannot
+ * self-train on its own flag output. Without human feedback, messages are ham.
  */
-async function fetchClassVectors(
+/** Exported for unit tests that seed NULL-verdict ham embeddings. */
+export async function fetchClassVectors(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   db: any,
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -167,11 +162,10 @@ async function fetchClassVectors(
     WHERE f.org_id = e.org_id AND f.thread_id = m.thread_id AND f.source = 'human'
     ORDER BY f.created_at DESC LIMIT 1
   )`;
-  const baselineSpam = sql`(m.verdict = 'spam' OR t.labels @> ARRAY['spam'])`;
-  // Effective class: human feedback overrides the baseline when present.
-  const isSpam = sql`(CASE WHEN ${hf} = 'spam' THEN true
-                           WHEN ${hf} = 'ham'  THEN false
-                           ELSE ${baselineSpam} END)`;
+  // Spam class trains ONLY on human feedback — never on auto-applied verdict
+  // or thread "spam" labels from flag scanners (that self-trains the centroid
+  // on its own flag output). Without human feedback, messages count as ham.
+  const isSpam = sql`(CASE WHEN ${hf} = 'spam' THEN true ELSE false END)`;
   const classFilter = cls === "spam" ? isSpam : sql`NOT ${isSpam}`;
 
   const rows = await db.execute(sql`

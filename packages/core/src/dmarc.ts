@@ -8,6 +8,9 @@
  */
 import { gunzipSync } from "node:zlib";
 
+/** Max inflated DMARC report size (gzip bombs → null, no OOM). */
+export const MAX_DMARC_INFLATED = 20 * 1024 * 1024;
+
 export interface DmarcRecord {
   source_ip: string;
   count: number;
@@ -41,7 +44,14 @@ export function parseDmarcReport(input: Buffer | string): ParsedDmarcReport | nu
     const buf = typeof input === "string" ? Buffer.from(input, "utf8") : input;
     // Detect gzip magic bytes 1f 8b
     const gzipped = buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b;
-    xml = (gzipped ? gunzipSync(buf) : buf).toString("utf8");
+    if (gzipped) {
+      // A compressed blob larger than the inflate cap can't be a real report.
+      if (buf.length > MAX_DMARC_INFLATED) return null;
+      xml = gunzipSync(buf, { maxOutputLength: MAX_DMARC_INFLATED }).toString("utf8");
+    } else {
+      if (buf.length > MAX_DMARC_INFLATED) return null;
+      xml = buf.toString("utf8");
+    }
   } catch {
     return null;
   }

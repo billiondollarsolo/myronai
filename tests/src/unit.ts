@@ -35,6 +35,21 @@ import "./llm.test.js";
 import "./attachment-text.test.js";
 // Cloudflare inbound adapter token auth (borrow #5) — self-registering.
 import "./inbound-auth.test.js";
+// Audit recommendations #1–#10 remediations — self-registering.
+import "./audit-fixes.test.js";
+// Approval-invariant regression (AUDIT_RECOMMENDATIONS_2 #1 residual) — self-registering.
+import "./approval-invariant.test.js";
+// Spam metric emission — self-registering.
+import "./spam-metric.test.js";
+// Feedback signature verification — self-registering.
+import "./feedback-signatures.test.js";
+// DKIM crypto (sign/verify) — self-registering.
+import "./dkim-crypto.test.js";
+// Remaining-fixes: ingest dedup + attachment unique, DMARC reap, WS org isolation, audit fail-closed.
+import "./data-integrity.test.js";
+import "./storage-lifecycle.test.js";
+import "./ws-isolation.test.js";
+import "./audit-failclosed.test.js";
 
 /**
  * Unit tests for pure-logic modules. No infrastructure required; these run
@@ -96,14 +111,33 @@ describe("directional list matcher", () => {
 
 describe("SSRF guard (isPrivateIp)", () => {
   test("flags loopback, private, link-local, and metadata addresses", () => {
-    for (const ip of ["127.0.0.1", "10.0.0.5", "192.168.1.1", "172.16.0.1", "169.254.169.254", "::1", "fd00::1", "::ffff:127.0.0.1"]) {
+    for (const ip of [
+      "127.0.0.1",
+      "10.0.0.5",
+      "192.168.1.1",
+      "172.16.0.1",
+      "169.254.169.254",
+      "::1",
+      "fd00::1",
+      "::ffff:127.0.0.1",
+      "::ffff:7f00:1", // hex form of 127.0.0.1
+      "0:0:0:0:0:ffff:10.0.0.1",
+      "[::ffff:169.254.169.254]",
+    ]) {
       assert.equal(isPrivateIp(ip), true, `${ip} should be private`);
     }
   });
   test("allows public addresses", () => {
-    for (const ip of ["8.8.8.8", "1.1.1.1", "93.184.216.34", "2606:4700:4700::1111"]) {
+    for (const ip of ["8.8.8.8", "1.1.1.1", "93.184.216.34", "2606:4700:4700::1111", "::ffff:8.8.8.8"]) {
       assert.equal(isPrivateIp(ip), false, `${ip} should be public`);
     }
+  });
+
+  test("does not treat hostnames starting with fc/fd/fe80 as private IPs", () => {
+    // isPrivateIp is IP-only; hostnames must never match ULA prefixes.
+    assert.equal(isPrivateIp("fcm.example.com"), false);
+    assert.equal(isPrivateIp("fd-cdn.example.com"), false);
+    assert.equal(isPrivateIp("fe80-edge.example.com"), false);
   });
 });
 

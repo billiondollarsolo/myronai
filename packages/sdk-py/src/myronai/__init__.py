@@ -30,6 +30,65 @@ class MyronAIError(Exception):
         self.details = details
 
 
+_CODE_KEYWORDS = __import__("re").compile(
+    r"\b(code|verification|otp|passcode|pin|one[- ]?time)\b", __import__("re").I
+)
+
+
+def _strip_html(html: str) -> str:
+    import re
+
+    html = re.sub(r"<script[\s\S]*?</script>", " ", html, flags=re.I)
+    html = re.sub(r"<style[\s\S]*?</style>", " ", html, flags=re.I)
+    html = re.sub(r"<[^>]+>", " ", html)
+    return re.sub(r"\s+", " ", html)
+
+
+def extract_verification_code(
+    subject: str,
+    text_body: str | None,
+    html_body: str | None,
+    code_regex: Any,
+    require_digit: bool = True,
+) -> str | None:
+    """Extract a verification code preferring keyword-adjacent matches.
+
+    Safe with groupless patterns (e.g. r"\\d{6}") — does not IndexError on group(1).
+    """
+    import re
+
+    text_first = f"{subject} {text_body or ''}".strip()
+    html_fallback = _strip_html(html_body) if html_body else ""
+    for haystack in [h for h in (text_first, html_fallback) if h]:
+        candidates: list[tuple[str, int]] = []
+        for m in code_regex.finditer(haystack):
+            # Prefer capture group 1 only when the pattern defines groups.
+            if m.re.groups:
+                code = m.group(1) if m.group(1) is not None else m.group(0)
+            else:
+                code = m.group(0)
+            if require_digit and not re.search(r"\d", code):
+                continue
+            candidates.append((code, m.start()))
+        if not candidates:
+            continue
+        best = candidates[0]
+        best_dist = float("inf")
+        for code, idx in candidates:
+            window_start = max(0, idx - 40)
+            window = haystack[window_start : idx + len(code) + 10]
+            kw = _CODE_KEYWORDS.search(window)
+            if kw:
+                dist = abs(idx - window_start - kw.start())
+                if dist < best_dist:
+                    best_dist = dist
+                    best = (code, idx)
+        if best_dist < float("inf"):
+            return best[0]
+        return candidates[0][0]
+    return None
+
+
 class MyronAIClient:
     def __init__(
         self,
@@ -100,43 +159,47 @@ class MyronAIClient:
     ) -> dict:
         """Wait for a verification code to arrive in an inbox.
 
-        Polls the inbox for new messages, extracts a code (4-8 digit number by
-        default), and returns it. The flagship use case: sign up for a website,
-        the site emails a code, read it here, complete signup.
+        Polls the inbox for new messages, extracts a keyword-adjacent
+        alphanumeric/digit code, and returns it. The flagship use case: sign
+        up for a website, the site emails a code, read it here, complete signup.
 
         Returns: {"code": "123456", "message_id": "...", "from": "...", "subject": "..."}
         """
         import re
         import time
 
-        code_regex = re.compile(pattern or r"\b(\d{4,8})\b")
-        seen: set[str] = set()
+        custom = pattern is not None
+        code_regex = re.compile(pattern or r"\b([A-Z0-9]{4,8})\b", re.IGNORECASE)
+        seen_messages: set[str] = set()
         start = time.monotonic()
 
         while (time.monotonic() - start) * 1000 < timeout_ms:
             threads = await self.messages.list(inbox_id, limit=10)
             for thread in threads.get("items", []):
-                if thread["id"] in seen:
-                    continue
-                seen.add(thread["id"])
                 full = await self.messages.get_thread(thread["id"])
-                msgs = full.get("messages", [])
-                if not msgs:
-                    continue
-                latest = msgs[-1]
-                if latest.get("direction") != "inbound":
-                    continue
-                if from_domain and from_domain not in latest.get("from", ""):
-                    continue
-                haystack = f"{latest.get('subject', '')} {latest.get('text_body') or ''} {latest.get('html_body') or ''}"
-                match = code_regex.search(haystack)
-                if match:
-                    return {
-                        "code": match.group(1) or match.group(0),
-                        "message_id": latest["id"],
-                        "from": latest.get("from", ""),
-                        "subject": latest.get("subject", ""),
-                    }
+                for msg in full.get("messages", []):
+                    mid = msg.get("id")
+                    if not mid or mid in seen_messages:
+                        continue
+                    seen_messages.add(mid)
+                    if msg.get("direction") != "inbound":
+                        continue
+                    if from_domain and from_domain not in msg.get("from", ""):
+                        continue
+                    code = extract_verification_code(
+                        msg.get("subject", ""),
+                        msg.get("text_body"),
+                        msg.get("html_body"),
+                        code_regex,
+                        require_digit=not custom,
+                    )
+                    if code:
+                        return {
+                            "code": code,
+                            "message_id": mid,
+                            "from": msg.get("from", ""),
+                            "subject": msg.get("subject", ""),
+                        }
             await asyncio.sleep(poll_interval_ms / 1000)
         raise MyronAIError(408, "timeout", f"No verification code found in inbox {inbox_id} after {timeout_ms}ms")
 

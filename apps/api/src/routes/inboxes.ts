@@ -8,7 +8,7 @@ import { randomId } from "@myronai/config";
 import { assertQuota, recordUsage, QuotaExceededError } from "@myronai/core";
 import { checkInboxAccess, requireAuth, requireHuman, requireScope, type AuthPrincipal } from "../lib/auth.js";
 import { ApiError, Errors } from "../lib/errors.js";
-import { lookupIdempotent, recordIdempotent } from "../lib/idempotency.js";
+import { beginIdempotent, recordIdempotent } from "../lib/idempotency.js";
 import { buildEmailAddress, randomLocalPart } from "@myronai/core";
 
 type Vars = { principal: AuthPrincipal };
@@ -94,15 +94,22 @@ inboxes.post(
     // Idempotency
     const idempKey = c.req.header("idempotency-key");
     if (idempKey) {
-      const prior = await lookupIdempotent(p, idempKey);
-      if (prior) return c.json(prior.body, prior.status as 200);
+      const gate = await beginIdempotent(p, idempKey, { method: c.req.method, path: c.req.path, body });
+      if (gate.kind === "conflict") throw Errors.conflict("Idempotency-Key reused with a different request");
+      if (gate.kind === "replay") return c.json(gate.body, gate.status as 200);
     }
 
-    // Resolve domain
+    // Resolve domain — always org-scoped so a caller cannot bind an address on
+    // another org's domain (cross-tenant inbound hijack).
     let domain;
     if (body.domain_id) {
-      const d = await db.select().from(schema.domains).where(eq(schema.domains.id, body.domain_id)).limit(1);
+      const d = await db
+        .select()
+        .from(schema.domains)
+        .where(and(eq(schema.domains.id, body.domain_id), eq(schema.domains.org_id, p.org_id)))
+        .limit(1);
       domain = d[0];
+      if (!domain) throw Errors.notFound("Domain not found");
     } else {
       const d = await db
         .select()
@@ -157,7 +164,7 @@ inboxes.post(
     await recordUsage(p.org_id, "inbox_created").catch(() => {});
 
     const response = serializeInbox(created!);
-    if (idempKey) await recordIdempotent(p, idempKey, c.req.path, 200, response);
+    if (idempKey) await recordIdempotent(p, idempKey, { method: c.req.method, path: c.req.path, body }, 200, response);
     return c.json(response, 201);
   },
 );
@@ -166,6 +173,8 @@ inboxes.post(
 inboxes.delete("/v1/inboxes/:id", requireAuth(), requireScope("inbox:delete"), async (c) => {
   const p = c.get("principal")!;
   const inbox = await loadInbox(c.req.param("id"), p);
+  const { deleteStorageForInboxes } = await import("../lib/storage-gc.js");
+  await deleteStorageForInboxes([inbox.id]);
   await db.delete(schema.inboxes).where(eq(schema.inboxes.id, inbox.id));
   return c.json({ deleted: true, id: inbox.id });
 });
@@ -219,6 +228,19 @@ inboxes.post(
     const p = c.get("principal")!;
     const inbox = await loadInbox(c.req.param("id"), p);
     const body = c.req.valid("json");
+
+    // Org-scope domain + email domain match (same class as inbox/group bind guards).
+    const domainRows = await db
+      .select()
+      .from(schema.domains)
+      .where(and(eq(schema.domains.id, body.domain_id), eq(schema.domains.org_id, p.org_id)))
+      .limit(1);
+    const domain = domainRows[0];
+    if (!domain) throw Errors.notFound("Domain not found");
+    const emailDomain = body.email_address.toLowerCase().split("@")[1];
+    if (emailDomain !== domain.name.toLowerCase()) {
+      throw Errors.validation(`email_address domain must match domain ${domain.name}`);
+    }
 
     // Check uniqueness
     const existing = await db

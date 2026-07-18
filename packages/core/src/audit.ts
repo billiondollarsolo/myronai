@@ -24,6 +24,22 @@ interface AuditParams {
   ip?: string;
 }
 
+/** Metric counter for failed audit writes (process-local; operators scrape logs/metrics). */
+let _auditFailures = 0;
+export function auditFailureCount(): number {
+  return _auditFailures;
+}
+
+/**
+ * Pure predicate: is auditing configured to fail closed? When true, a failed
+ * audit write for a privileged action propagates (rejects) so the caller can
+ * abort the mutation's success response rather than silently losing the trail.
+ * Reads env at call time; only "1"/"true" enable it (default: best-effort).
+ */
+export function auditFailClosed(): boolean {
+  return process.env.AUDIT_FAIL_CLOSED === "1" || process.env.AUDIT_FAIL_CLOSED === "true";
+}
+
 /** Record a permanent audit event (admin actions, auth events). */
 export async function recordAudit(params: AuditParams): Promise<void> {
   try {
@@ -36,27 +52,59 @@ export async function recordAudit(params: AuditParams): Promise<void> {
               ${JSON.stringify(params.metadata ?? {})}::jsonb, ${params.ip ?? null})
     `;
   } catch (e) {
-    console.error("[audit] recordAudit failed:", e instanceof Error ? e.message : e);
+    _auditFailures += 1;
+    // Loud durable signal — do not silently swallow privileged-action audit loss.
+    console.error(
+      `[audit] recordAudit FAILED (count=${_auditFailures}):`,
+      e instanceof Error ? e.message : e,
+      { action: params.action, org_id: params.org_id, target_type: params.target_type, target_id: params.target_id },
+    );
+    // Re-throw only when explicitly requested (high-assurance paths can await + catch).
+    if (auditFailClosed()) {
+      throw e instanceof Error ? e : new Error(String(e));
+    }
   }
 }
 
-/** Convenience: record audit from a resolved principal. */
-export function auditFromPrincipal(
+/**
+ * Convenience: record audit from a resolved principal.
+ *
+ * Returns a promise so SECURITY-CRITICAL call sites can `await` it and abort a
+ * privileged mutation whose audit could not be written. Behavior by mode:
+ *   - default (AUDIT_FAIL_CLOSED unset): ALWAYS resolves — a write failure is
+ *     logged and swallowed, so existing non-awaiting callers are unaffected.
+ *   - fail-closed (AUDIT_FAIL_CLOSED=1/true): REJECTS on write failure so an
+ *     awaiting handler surfaces the error before returning success.
+ *
+ * @param writer injectable audit writer (defaults to {@link recordAudit}); the
+ *   seam that keeps fail-closed propagation unit-testable without a database.
+ */
+export async function auditFromPrincipal(
   p: { org_id: string; type: "user" | "api_key"; id: string },
   action: string,
   target_type?: string,
   target_id?: string,
   metadata?: Record<string, unknown>,
-): void {
-  recordAudit({
-    org_id: p.org_id,
-    actor_type: p.type === "user" ? "user" : "api_key",
-    actor_id: p.id,
-    action,
-    target_type,
-    target_id,
-    metadata,
-  });
+  writer: (params: AuditParams) => Promise<void> = recordAudit,
+): Promise<void> {
+  try {
+    await writer({
+      org_id: p.org_id,
+      actor_type: p.type === "user" ? "user" : "api_key",
+      actor_id: p.id,
+      action,
+      target_type,
+      target_id,
+      metadata,
+    });
+  } catch (e) {
+    console.error("[audit] auditFromPrincipal failed:", e instanceof Error ? e.message : e);
+    // Propagate ONLY in fail-closed mode; default mode stays best-effort so
+    // fire-and-forget callers never see a rejection.
+    if (auditFailClosed()) {
+      throw e instanceof Error ? e : new Error(String(e));
+    }
+  }
 }
 
 interface EventParams {

@@ -33,16 +33,22 @@ export class MailgunProvider implements IOutboundProvider {
     if (msg.html) form.set("html", msg.html);
     if (msg.replyTo) form.set("h:Reply-To", msg.replyTo);
     for (const [k, v] of Object.entries(msg.headers ?? {})) form.set(`h:${k}`, v);
+    if (msg.idempotencyKey) form.set("v:myronai-idempotency-key", msg.idempotencyKey);
 
     for (const att of msg.attachments ?? []) {
       form.append("attachment", new Blob([att.content], { type: att.contentType }), att.filename);
     }
 
+    const reqHeaders: Record<string, string> = {
+      authorization: `Basic ${Buffer.from(`api:${this.apiKey}`).toString("base64")}`,
+    };
+    if (msg.idempotencyKey) {
+      reqHeaders["Idempotency-Key"] = msg.idempotencyKey;
+    }
+
     const res = await fetch(`${this.baseUrl}/v3/${this.domain}/messages`, {
       method: "POST",
-      headers: {
-        authorization: `Basic ${Buffer.from(`api:${this.apiKey}`).toString("base64")}`,
-      },
+      headers: reqHeaders,
       body: form,
     });
 

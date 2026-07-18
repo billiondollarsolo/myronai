@@ -21,6 +21,11 @@ export interface OutboundMessage {
    * support a separate envelope-from use this; others fall back to `from`.
    */
   envelopeFrom?: string;
+  /**
+   * Provider API Idempotency-Key (not a MIME header). When set, adapters send
+   * it as the HTTP `Idempotency-Key` so a crash-after-accept retry de-dupes.
+   */
+  idempotencyKey?: string;
 }
 
 export interface SendResult {

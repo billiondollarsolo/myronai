@@ -38,6 +38,15 @@ export function createRedis(): IORedis {
   return new IORedis(env().REDIS_URL, { maxRetriesPerRequest: null, enableReadyCheck: false });
 }
 
+/** Shared Redis client for rate-limiting / counters (reused across requests). */
+let _rateLimitRedis: IORedis | null = null;
+export function getRateLimitRedis(): IORedis {
+  if (!_rateLimitRedis) {
+    _rateLimitRedis = createRedis();
+  }
+  return _rateLimitRedis;
+}
+
 // ── Queue names ────────────────────────────────────────────────────────────
 export const QUEUES = {
   ingest: "ingest", // inbound message parsing
@@ -67,6 +76,14 @@ export interface WebhookJob {
   inbox_id: string | null;
   /** If set, the webhook worker records this manual redelivery against the original row. */
   manual_delivery_id?: string;
+  /**
+   * Per-subscriber delivery. When set, the worker delivers only to this webhook
+   * and lets BullMQ retry (no whole-org re-fan-out). When absent, the worker
+   * fans out once into per-webhook jobs with a shared event_id.
+   */
+  webhook_id?: string;
+  /** Stable across retries; included in the signed body + delivery headers. */
+  event_id?: string;
 }
 
 export interface PolicyJob {
@@ -78,13 +95,11 @@ export interface PolicyJob {
 // don't need. Using `Queue<unknown>` keeps the API simple for callers.
 const _queues = new Map<QueueName, Queue>();
 
-// Per-queue default job options. The outbound worker relies on BullMQ retries
-// (it re-throws on failure): without `attempts` BullMQ defaults to a single try,
-// so a transient provider failure would drop the mail permanently. Retry the
-// whole send (chain pass) up to 5x with exponential backoff. Other queues keep
-// BullMQ's defaults (webhooks self-reschedules; ingest/housekeeping are idempotent).
+// Per-queue default job options. Outbound + webhooks rely on BullMQ retries
+// (they re-throw on failure): without `attempts` BullMQ defaults to a single try.
 const _defaultJobOptions: Partial<Record<QueueName, JobsOptions>> = {
   outbound: { attempts: 5, backoff: { type: "exponential", delay: 5_000 } },
+  webhooks: { attempts: 5, backoff: { type: "exponential", delay: 2_000 } },
 };
 
 /** Get (or lazily create) a named queue. */

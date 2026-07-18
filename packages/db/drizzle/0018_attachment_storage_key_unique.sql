@@ -1,0 +1,23 @@
+-- Migration 0018: unique index on attachments.storage_key (defense-in-depth).
+--
+-- The storage key already embeds a unique attId
+-- (attachments/<messageId>/<attId>/<filename>), so distinct attachments cannot
+-- collide in practice. This unique index guarantees one blob per key even if the
+-- key derivation ever regresses.
+--
+-- NOTE for older databases: rows written BEFORE the attId was added to the key
+-- may share a storage_key (e.g. two same-named parts under the same message).
+-- Such duplicates must be deduped before this index can be created. On a legacy
+-- DB where the CREATE UNIQUE INDEX below fails on existing duplicates, run:
+--
+--   WITH ranked AS (
+--     SELECT id, ROW_NUMBER() OVER (
+--       PARTITION BY storage_key ORDER BY created_at ASC, id ASC
+--     ) AS rn
+--     FROM attachments
+--   )
+--   DELETE FROM attachments WHERE id IN (SELECT id FROM ranked WHERE rn > 1);
+--
+-- then re-run this migration.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_attachments_storage_key
+  ON "attachments" ("storage_key");

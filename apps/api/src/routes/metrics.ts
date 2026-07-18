@@ -51,10 +51,17 @@ metrics.get("/v1/metrics/usage", requireAuth(), requireScope("metrics:read"), as
   ];
   const out: Record<string, number> = {};
 
-  // Pod isolation: a pod-scoped key's counts are constrained to its pod's inboxes.
-  const podIds = p.pod_id != null ? await effectiveInboxIds(p) : null;
-  const inboxScope = podIds ? inArray(schema.messages.inbox_id, podIds.length ? podIds : ["__none__"]) : eq(schema.messages.org_id, p.org_id);
-  const threadScope = podIds ? inArray(schema.threads.inbox_id, podIds.length ? podIds : ["__none__"]) : eq(schema.threads.org_id, p.org_id);
+  // Always apply effectiveInboxIds so pod-scoped AND non-pod restricted keys
+  // (inbox_ids allowlist) only see counts for inboxes they can access.
+  const scopeIds = await effectiveInboxIds(p);
+  const inboxScope =
+    scopeIds !== null
+      ? inArray(schema.messages.inbox_id, scopeIds.length ? scopeIds : ["__none__"])
+      : eq(schema.messages.org_id, p.org_id);
+  const threadScope =
+    scopeIds !== null
+      ? inArray(schema.threads.inbox_id, scopeIds.length ? scopeIds : ["__none__"])
+      : eq(schema.threads.org_id, p.org_id);
 
   if (requested.includes("message_count")) {
     out.message_count = (await db.select({ c: count() }).from(schema.messages).where(inboxScope))[0]?.c ?? 0;
@@ -63,9 +70,10 @@ metrics.get("/v1/metrics/usage", requireAuth(), requireScope("metrics:read"), as
     out.thread_count = (await db.select({ c: count() }).from(schema.threads).where(threadScope))[0]?.c ?? 0;
   }
   if (requested.includes("inbox_count")) {
-    out.inbox_count = podIds
-      ? podIds.length
-      : (await db.select({ c: count() }).from(schema.inboxes).where(eq(schema.inboxes.org_id, p.org_id)))[0]?.c ?? 0;
+    out.inbox_count =
+      scopeIds !== null
+        ? scopeIds.length
+        : (await db.select({ c: count() }).from(schema.inboxes).where(eq(schema.inboxes.org_id, p.org_id)))[0]?.c ?? 0;
   }
   if (requested.includes("storage_bytes")) {
     const r = await db

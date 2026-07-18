@@ -123,7 +123,7 @@ agents.post("/v1/agents", requireAuth(), requireRole("owner", "admin"), zValidat
     created_by: p.id,
   });
 
-  auditFromPrincipal(p, "agent.create", "agent", agentId, { name: body.name });
+  await auditFromPrincipal(p, "agent.create", "agent", agentId, { name: body.name });
   return c.json({
     agent: created,
     mailbox,
@@ -167,5 +167,5 @@ agents.delete("/v1/agents/:id", requireAuth(), requireHuman(), async (c) => {
     .where(and(eq(schema.agents.id, id), eq(schema.agents.org_id, p.org_id)))
     .returning({ id: schema.agents.id });
   if (!deleted) throw Errors.notFound("Agent not found");
-  auditFromPrincipal(p, "agent.delete", "agent", id); return c.json({ deleted: true, id });
+  await auditFromPrincipal(p, "agent.delete", "agent", id); return c.json({ deleted: true, id });
 });

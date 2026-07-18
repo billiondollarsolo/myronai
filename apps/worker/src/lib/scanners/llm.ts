@@ -50,7 +50,7 @@ export function llmEnabled(): boolean {
 const cache = new Map<string, LlmVerdict>();
 const CACHE_MAX = 500;
 
-/** Simple daily cap: reset the counter when the UTC day rolls over. */
+/** In-process fallback only when Redis is unavailable. */
 let dayKey = "";
 let callsToday = 0;
 
@@ -87,28 +87,56 @@ export class LlmScanner implements Scanner {
     }
   }
 
-  /** Enforce the daily cap, then call + cache. Cap reached → null (skip spend). */
+  /**
+   * Shared daily cap via Redis INCR (shared across replicas). Increment only
+   * after a successful callLlm so failures do not consume the budget. On Redis
+   * error, fall back to in-process counting (never block mail).
+   */
   private async classifyCapped(
     content: string,
     hash: string,
     cfg: LlmConfig,
   ): Promise<LlmVerdict | null> {
     const today = new Date().toISOString().slice(0, 10);
-    if (today !== dayKey) {
-      dayKey = today;
-      callsToday = 0;
+    const redisKey = `spam:llm:daily:${today}`;
+
+    // Pre-check: if already over cap, skip before paying for the call.
+    try {
+      const { getRateLimitRedis } = await import("@myronai/queue");
+      const redis = getRateLimitRedis();
+      const current = Number((await redis.get(redisKey)) ?? 0);
+      if (current >= cfg.dailyCap) return null;
+    } catch {
+      // Fall back to in-process counter for the pre-check.
+      if (today !== dayKey) {
+        dayKey = today;
+        callsToday = 0;
+      }
+      if (callsToday >= cfg.dailyCap) return null;
     }
-    if (callsToday >= cfg.dailyCap) return null;
-    callsToday += 1;
 
     const verdict = await this.callLlm(content, cfg);
-    if (verdict) {
-      if (cache.size >= CACHE_MAX) {
-        const oldest = cache.keys().next().value;
-        if (oldest !== undefined) cache.delete(oldest);
+    if (!verdict) return null; // failed call does NOT consume the cap
+
+    // Successful call — increment shared counter.
+    try {
+      const { getRateLimitRedis } = await import("@myronai/queue");
+      const redis = getRateLimitRedis();
+      const n = await redis.incr(redisKey);
+      if (n === 1) await redis.expire(redisKey, 86_400 + 3_600);
+    } catch {
+      if (today !== dayKey) {
+        dayKey = today;
+        callsToday = 0;
       }
-      cache.set(hash, verdict);
+      callsToday += 1;
     }
+
+    if (cache.size >= CACHE_MAX) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
+    cache.set(hash, verdict);
     return verdict;
   }
 

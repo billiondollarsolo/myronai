@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { logger } from "hono/logger";
+import { bodyLimit } from "hono/body-limit";
 import { serve } from "@hono/node-server";
 import { env } from "@myronai/config";
 import { authMiddleware } from "./lib/auth.js";
@@ -53,8 +54,16 @@ app.use(
     credentials: true,
     allowHeaders: ["Content-Type", "Authorization", "Idempotency-Key", "X-Internal-Token"],
     allowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    exposeHeaders: ["Set-Cookie"],
+    exposeHeaders: ["Set-Cookie", "Retry-After"],
     maxAge: 86400,
+  }),
+);
+// Hard request body size limit (30 MB) on the API surface — prevents multi-GB JSON buffering DoS.
+app.use(
+  "/v1/*",
+  bodyLimit({
+    maxSize: 30 * 1024 * 1024,
+    onError: (c) => c.json({ error: { code: "payload_too_large", message: "Request body exceeds 30MB limit" } }, 413),
   }),
 );
 app.onError(errorHandler);

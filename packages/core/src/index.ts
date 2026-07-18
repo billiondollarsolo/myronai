@@ -14,3 +14,4 @@ export * from "./verdict.js";
 export * from "./centroid.js";
 export * from "./centroid-invalidation.js";
 export * from "./ssrf.js";
+export * from "./crypto.js";

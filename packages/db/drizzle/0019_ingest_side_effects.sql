@@ -1,0 +1,17 @@
+-- Migration 0019: at-least-once ingest side-effects latch.
+--
+-- Closes the forward/webhook/metering-loss window: the inbound insert commits
+-- (dedup index), then forwards + webhooks + metering run. A crash in between left
+-- the row present, so a retry saw it as a "duplicate" and skipped the downstream —
+-- losing the forward/webhook/metering permanently.
+--
+-- With this column the insert path (and the duplicate-recovery path) run the
+-- downstream idempotently and flip this true only AFTER it completes; a retry
+-- with side_effects_done=false re-runs instead of short-circuiting.
+--
+-- Additive + back-compatible: existing rows default to false. That is safe —
+-- the downstream is idempotent (deterministic forward ids + onConflictDoNothing,
+-- deterministic webhook/WS/embedding jobIds), so a one-time re-run of legacy rows
+-- (should any be reprocessed) cannot double-forward. A backfill to true for
+-- already-processed history is optional and left to operators.
+ALTER TABLE "messages" ADD COLUMN IF NOT EXISTS "side_effects_done" boolean NOT NULL DEFAULT false;

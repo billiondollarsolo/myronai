@@ -1,4 +1,4 @@
-import { boolean, integer, jsonb, pgTable, text, timestamp } from "./_helpers.js";
+import { boolean, integer, jsonb, pgTable, text, timestamp, uniqueIndex } from "./_helpers.js";
 import { inboxes } from "./domains.js";
 import { orgs } from "./org.js";
 
@@ -68,6 +68,8 @@ export const messages = pgTable("messages", {
     .default("received")
     .notNull(),
   message_id_header: text("message_id_header"),
+  /** Provider-assigned message id for bounce/complaint attribution (nullable). */
+  provider_message_id: text("provider_message_id"),
   in_reply_to: text("in_reply_to"),
   references: text("references_headers").array().notNull().default([]),
   headers: jsonb("headers").$type<Record<string, string>>().default({}).notNull(),
@@ -81,26 +83,41 @@ export const messages = pgTable("messages", {
     jsonb("scanner_results").$type<
       { scanner: string; verdict: "spam" | "virus" | null; score?: number; action?: "reject" | "flag"; labels?: string[] }[]
     >(),
+  // At-least-once ingest side-effects latch. The row is inserted (dedup index),
+  // then forwards/webhooks/metering run; this flips true only AFTER they complete.
+  // A crash between the insert commit and side-effects leaves it false, so a retry
+  // re-runs the (idempotent) downstream instead of short-circuiting as a duplicate.
+  side_effects_done: boolean("side_effects_done").default(false).notNull(),
   created_at: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
 });
 
 // ── attachments ─────────────────────────────────────────────────────────────
-export const attachments = pgTable("attachments", {
-  id: text("id").primaryKey(),
-  message_id: text("message_id")
-    .notNull()
-    .references(() => messages.id, { onDelete: "cascade" }),
-  filename: text("filename").notNull(),
-  content_type: text("content_type").notNull(),
-  size: integer("size").notNull(),
-  storage_key: text("storage_key").notNull(),
-  cid: text("cid"),
-  // Extracted plaintext for SAFE attachment types (text/plain, application/json,
-  // text/csv, text/markdown) under a size cap; folded into message search.
-  // Binary/unknown/oversized attachments leave this null.
-  search_text: text("search_text"),
-  created_at: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
-});
+export const attachments = pgTable(
+  "attachments",
+  {
+    id: text("id").primaryKey(),
+    message_id: text("message_id")
+      .notNull()
+      .references(() => messages.id, { onDelete: "cascade" }),
+    filename: text("filename").notNull(),
+    content_type: text("content_type").notNull(),
+    size: integer("size").notNull(),
+    storage_key: text("storage_key").notNull(),
+    cid: text("cid"),
+    // Extracted plaintext for SAFE attachment types (text/plain, application/json,
+    // text/csv, text/markdown) under a size cap; folded into message search.
+    // Binary/unknown/oversized attachments leave this null.
+    search_text: text("search_text"),
+    created_at: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => ({
+    // Defense-in-depth: the storage key already embeds a unique attId
+    // (attachments/<msgId>/<attId>/<name>), so collisions can't happen in
+    // practice — but a unique index guarantees one blob per key even if the
+    // key derivation ever regresses.
+    storageKeyUniq: uniqueIndex("idx_attachments_storage_key").on(t.storage_key),
+  }),
+);
 
 export type MessageRow = typeof messages.$inferSelect;
 export type NewMessage = typeof messages.$inferInsert;

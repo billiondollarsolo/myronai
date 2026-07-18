@@ -60,6 +60,12 @@ const schema = z.object({
   // list (e.g. "rspamd"); empty means none (auth only). Read directly by the
   // worker's scanner registry — declared here for validation + documentation.
   SPAM_SCANNERS: z.string().optional(),
+  // When true, reject-class scanners (clamav) that throw fail closed (quarantine)
+  // instead of delivering unscanned mail. Default off preserves historical behavior.
+  SPAM_SCANNER_FAIL_CLOSED: z
+    .string()
+    .default("false")
+    .transform((v) => v.trim().toLowerCase() === "true" || v.trim() === "1"),
   RSPAMD_URL: z.string().optional(),
   CLAMAV_HOST: z.string().optional(),
   CLAMAV_PORT: z.coerce.number().optional(),
@@ -107,9 +113,25 @@ const schema = z.object({
   FEEDBACK_INBOUND_TOKEN: z.string().optional(),
   RESEND_WEBHOOK_SECRET: z.string().optional(),
   SENDGRID_WEBHOOK_VERIFICATION_KEY: z.string().optional(),
+  // Postmark does not sign webhook bodies — protect the receiver with HTTP Basic
+  // Auth. Set to the expected "username:password" (as embedded in the Postmark
+  // webhook URL). Unset → the Postmark receiver stays token-only (back-compat).
+  POSTMARK_WEBHOOK_SECRET: z.string().optional(),
+  // Shared secret for verifying Brevo webhooks (hex HMAC-SHA256 over the raw
+  // body, sent in x-brevo-signature / x-mailin-signature). Unset → the Brevo
+  // receiver stays token-only (back-compat).
+  BREVO_WEBHOOK_SECRET: z.string().optional(),
   SOFT_BOUNCE_COOLDOWN_MINUTES: z.coerce.number().default(1440),
   // DKIM rotation grace period (days). Previous selector stays active until it elapses.
   DKIM_ROTATION_GRACE_DAYS: z.coerce.number().default(14),
+  // At-rest encryption for DKIM private signing keys (audit #4, Phase 2). A
+  // base64-encoded 32-byte key for AES-256-GCM (generate: `openssl rand -base64 32`).
+  // OPT-IN + BACK-COMPAT: when UNSET, private keys are stored as today (plaintext)
+  // and existing rows keep working. When set, NEW writes are encrypted while legacy
+  // plaintext rows still decrypt transparently — no backfill migration required.
+  // Read directly by packages/core/src/crypto.ts at call time; declared here for
+  // validation + documentation.
+  DKIM_ENCRYPTION_KEY: z.string().optional(),
   // SRS (Sender Rewriting Scheme) secret for envelope-from rewriting of forwarded mail.
   SRS_SECRET: z.string().optional(),
   SRS_BOUNCER_DOMAIN: z.string().optional(),

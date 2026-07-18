@@ -32,12 +32,18 @@ export class ResendProvider implements IOutboundProvider {
       })),
     };
 
+    const reqHeaders: Record<string, string> = {
+      authorization: `Bearer ${this.apiKey}`,
+      "content-type": "application/json",
+    };
+    // Real provider API idempotency (not a MIME header) — crash-after-accept retries de-dupe.
+    if (msg.idempotencyKey) {
+      reqHeaders["Idempotency-Key"] = msg.idempotencyKey;
+    }
+
     const res = await fetch("https://api.resend.com/emails", {
       method: "POST",
-      headers: {
-        authorization: `Bearer ${this.apiKey}`,
-        "content-type": "application/json",
-      },
+      headers: reqHeaders,
       body: JSON.stringify(body),
     });
 

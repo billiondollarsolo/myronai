@@ -13,7 +13,7 @@ import {
   type RolePreset,
 } from "@myronai/contracts";
 import { db, schema } from "@myronai/db";
-import { recordEvent } from "@myronai/core";
+import { recordAudit, recordEvent } from "@myronai/core";
 
 /** Authenticated principal — either a human session or an API key. */
 export interface AuthPrincipal {
@@ -59,16 +59,39 @@ export const authMiddleware: MiddlewareHandler<{ Variables: Vars }> = async (c, 
       if (ipAllowList && Array.isArray(ipAllowList) && ipAllowList.length > 0) {
         const clientIp = c.req.header("x-forwarded-for")?.split(",")[0]?.trim() ?? c.req.header("x-real-ip") ?? "127.0.0.1";
         if (!ipAllowList.includes(clientIp)) {
+          // Always-on audit (recordEvent is org opt-in and may be off).
+          void recordAudit({
+            org_id: principal.org_id,
+            actor_type: "api_key",
+            actor_id: principal.id,
+            action: "auth.ip_blocked",
+            target_type: "endpoint",
+            target_id: c.req.path,
+            ip: clientIp,
+            metadata: { method: c.req.method },
+          }).catch(() => {});
           throw Errors.forbidden(`IP ${clientIp} not in allow-list for this API key`);
         }
       }
 
-      // ── Rate limiting (sliding window via Valkey) ──
+      // ── Rate limiting (fixed minute window via Valkey) ──
       const rateLimit = await getKeyField(principal.id, "rate_limit_per_minute");
       if (rateLimit && typeof rateLimit === "number" && rateLimit > 0) {
-        const allowed = await checkRateLimit(principal.id, rateLimit);
+        const { allowed, retryAfterSeconds } = await checkRateLimit(principal.id, rateLimit);
         if (!allowed) {
-          throw Errors.rateLimited(`Rate limit exceeded (${rateLimit}/min) for this API key`);
+          void recordAudit({
+            org_id: principal.org_id,
+            actor_type: "api_key",
+            actor_id: principal.id,
+            action: "auth.rate_limited",
+            target_type: "endpoint",
+            target_id: c.req.path,
+            ip: c.req.header("x-forwarded-for") ?? undefined,
+            metadata: { method: c.req.method, limit: rateLimit },
+          }).catch(() => {});
+          throw Errors.rateLimited(`Rate limit exceeded (${rateLimit}/min) for this API key`, {
+            retryAfter: retryAfterSeconds,
+          });
         }
       }
 
@@ -88,6 +111,46 @@ export const authMiddleware: MiddlewareHandler<{ Variables: Vars }> = async (c, 
       }).catch(() => {});
       return next();
     }
+    // Bad key: always-on audit_log. Use a real org FK when the default org
+    // exists; otherwise skip the write (org_id is NOT NULL FK → silent fail).
+    void (async () => {
+      try {
+        const defaultOrg = process.env.DEFAULT_ORG_ID ?? "org_default";
+        const orgRow = await db
+          .select({ id: schema.orgs.id })
+          .from(schema.orgs)
+          .where(eq(schema.orgs.id, defaultOrg))
+          .limit(1);
+        if (!orgRow[0]) {
+          // Fall back to any seeded org so the FK still succeeds.
+          const any = await db.select({ id: schema.orgs.id }).from(schema.orgs).limit(1);
+          if (!any[0]) return; // no orgs yet — skip rather than FK-fail
+          await recordAudit({
+            org_id: any[0].id,
+            actor_type: "system",
+            actor_id: key.startsWith("myronai_") ? key.slice(0, 16) : "invalid",
+            action: "auth.key_rejected",
+            target_type: "endpoint",
+            target_id: c.req.path,
+            ip: c.req.header("x-forwarded-for") ?? undefined,
+            metadata: { method: c.req.method },
+          });
+          return;
+        }
+        await recordAudit({
+          org_id: defaultOrg,
+          actor_type: "system",
+          actor_id: key.startsWith("myronai_") ? key.slice(0, 16) : "invalid",
+          action: "auth.key_rejected",
+          target_type: "endpoint",
+          target_id: c.req.path,
+          ip: c.req.header("x-forwarded-for") ?? undefined,
+          metadata: { method: c.req.method },
+        });
+      } catch {
+        /* never block auth on audit */
+      }
+    })();
     throw Errors.unauthorized("Invalid API key");
   }
 
@@ -138,6 +201,67 @@ async function resolveApiKey(rawKey: string): Promise<AuthPrincipal | null> {
   };
 }
 
+/**
+ * Compute the inbox ids a human member may see.
+ * Returns null for admin/owner (unrestricted within the org).
+ * Shared by HTTP resolveSession and the WebSocket stream plane.
+ */
+export async function computeVisibleInboxIds(
+  orgId: string,
+  userId: string,
+  role: GlobalRole,
+): Promise<string[] | null> {
+  if (role === "admin" || role === "owner") return null;
+
+  const assignments = await db
+    .select()
+    .from(schema.user_agent_roles)
+    .where(eq(schema.user_agent_roles.user_id, userId));
+  const agentIds = assignments.map((a) => a.agent_id);
+
+  const personalInboxes = await db
+    .select({ id: schema.inboxes.id })
+    .from(schema.inboxes)
+    .where(
+      and(
+        eq(schema.inboxes.org_id, orgId),
+        eq(schema.inboxes.user_id, userId),
+        eq(schema.inboxes.type, "personal"),
+      ),
+    );
+
+  const inboxSet = new Set<string>(personalInboxes.map((i) => i.id));
+
+  if (agentIds.length > 0) {
+    const agentInboxes = await db
+      .select({ id: schema.inboxes.id })
+      .from(schema.inboxes)
+      .where(and(eq(schema.inboxes.org_id, orgId), inArray(schema.inboxes.agent_id, agentIds)));
+    agentInboxes.forEach((i) => inboxSet.add(i.id));
+  }
+
+  const groupMemberships = await db
+    .select({ group_id: schema.mail_group_members.group_id })
+    .from(schema.mail_group_members)
+    .where(eq(schema.mail_group_members.user_id, userId));
+  const groupIds = groupMemberships.map((g) => g.group_id);
+  if (groupIds.length > 0) {
+    const groupInboxes = await db
+      .select({ mailbox_id: schema.mail_groups.mailbox_id })
+      .from(schema.mail_groups)
+      .where(inArray(schema.mail_groups.id, groupIds));
+    groupInboxes.forEach((g) => inboxSet.add(g.mailbox_id));
+  }
+
+  const catchAllInboxes = await db
+    .select({ id: schema.inboxes.id })
+    .from(schema.inboxes)
+    .where(and(eq(schema.inboxes.org_id, orgId), eq(schema.inboxes.is_catch_all, true)));
+  catchAllInboxes.forEach((i) => inboxSet.add(i.id));
+
+  return [...inboxSet];
+}
+
 async function resolveSession(cookieHeader: string): Promise<AuthPrincipal | null> {
   try {
     // Parse the better-auth session token from the cookie header directly.
@@ -165,85 +289,16 @@ async function resolveSession(cookieHeader: string): Promise<AuthPrincipal | nul
     const orgId = user.org_id ?? process.env.DEFAULT_ORG_ID ?? "org_default";
     const role = (user.role ?? "member") as GlobalRole;
 
-    // Admins/owners see all org inboxes. Members see only their personal
-    // inboxes (agent_id IS NULL) + inboxes for agents they're assigned to.
-    if (role === "admin" || role === "owner") {
-      return {
-        type: "user",
-        id: user.id,
-        org_id: orgId,
-        scopes: HUMAN_SCOPES,
-        inbox_ids: null, // all
-        user_role: role,
-        agent_roles: [],
-      };
-    }
-
-    // Member: compute visible inboxes from:
-    //   1. Personal mailboxes WHERE user_id = this user
-    //   2. Agent mailboxes WHERE agent_id ∈ their agent assignments
-    //   3. Group/shared mailboxes WHERE group_id ∈ groups they're a member of
-    //   4. Catch-all inbox (visible to all org members)
     const assignments = await db
       .select()
       .from(schema.user_agent_roles)
       .where(eq(schema.user_agent_roles.user_id, user.id));
-    const agentIds = assignments.map((a) => a.agent_id);
     const agent_roles: AgentAssignment[] = assignments.map((a) => ({
       agent_id: a.agent_id,
       role: a.role as AgentRole,
     }));
 
-    // 1. Personal mailboxes owned by this user
-    const personalInboxes = await db
-      .select({ id: schema.inboxes.id })
-      .from(schema.inboxes)
-      .where(
-        and(
-          eq(schema.inboxes.org_id, orgId),
-          eq(schema.inboxes.user_id, user.id),
-          eq(schema.inboxes.type, "personal"),
-        ),
-      );
-
-    const inboxSet = new Set<string>(personalInboxes.map((i) => i.id));
-
-    // 2. Agent mailboxes from assignments
-    if (agentIds.length > 0) {
-      const agentInboxes = await db
-        .select({ id: schema.inboxes.id })
-        .from(schema.inboxes)
-        .where(
-          and(
-            eq(schema.inboxes.org_id, orgId),
-            inArray(schema.inboxes.agent_id, agentIds),
-          ),
-        );
-      agentInboxes.forEach((i) => inboxSet.add(i.id));
-    }
-
-    // 3. Group/shared mailboxes from group membership
-    const groupMemberships = await db
-      .select({ group_id: schema.mail_group_members.group_id })
-      .from(schema.mail_group_members)
-      .where(eq(schema.mail_group_members.user_id, user.id));
-    const groupIds = groupMemberships.map((g) => g.group_id);
-    if (groupIds.length > 0) {
-      const groupInboxes = await db
-        .select({ mailbox_id: schema.mail_groups.mailbox_id })
-        .from(schema.mail_groups)
-        .where(inArray(schema.mail_groups.id, groupIds));
-      groupInboxes.forEach((g) => inboxSet.add(g.mailbox_id));
-    }
-
-    // 4. Catch-all inbox (visible to all)
-    const catchAllInboxes = await db
-      .select({ id: schema.inboxes.id })
-      .from(schema.inboxes)
-      .where(and(eq(schema.inboxes.org_id, orgId), eq(schema.inboxes.is_catch_all, true)));
-    catchAllInboxes.forEach((i) => inboxSet.add(i.id));
-
-    const inbox_ids = [...inboxSet];
+    const inbox_ids = await computeVisibleInboxIds(orgId, user.id, role);
 
     return {
       type: "user",
@@ -252,7 +307,7 @@ async function resolveSession(cookieHeader: string): Promise<AuthPrincipal | nul
       scopes: HUMAN_SCOPES,
       inbox_ids,
       user_role: role,
-      agent_roles,
+      agent_roles: role === "admin" || role === "owner" ? [] : agent_roles,
     };
   } catch (e) {
     console.error("[auth] resolveSession error:", e instanceof Error ? e.message : e);
@@ -429,24 +484,42 @@ async function getKeyField(keyId: string, field: string): Promise<unknown> {
   return (row as Record<string, unknown>)[field];
 }
 
+/** Pure minute-bucket key + retry-after (exported for unit tests). */
+export function rateLimitBucket(keyId: string, nowMs: number = Date.now()): {
+  windowKey: string;
+  retryAfterSeconds: number;
+  minuteBucket: number;
+} {
+  const minuteBucket = Math.floor(nowMs / 60_000);
+  const retryAfterSeconds = Math.max(1, Math.ceil(((minuteBucket + 1) * 60_000 - nowMs) / 1000));
+  return { windowKey: `ratelimit:${keyId}:${minuteBucket}`, retryAfterSeconds, minuteBucket };
+}
+
 /**
- * Sliding-window rate limiter using Valkey/Redis INCR + EXPIRE.
- * Returns true if the request is within the limit, false if exceeded.
+ * Fixed-window rate limiter using Valkey/Redis INCR + EXPIRE.
+ * Bucket granularity is one minute so `limitPerMinute` is actually per minute.
+ * Returns `{ allowed, retryAfterSeconds }` — retryAfter is seconds until the
+ * current minute window ends when limited.
  */
-export async function checkRateLimit(keyId: string, limitPerMinute: number): Promise<boolean> {
+export async function checkRateLimit(
+  keyId: string,
+  limitPerMinute: number,
+  nowMs: number = Date.now(),
+  /** Optional injected redis for tests (must implement incr + expire). */
+  redis?: { incr(k: string): Promise<number>; expire(k: string, s: number): Promise<unknown> },
+): Promise<{ allowed: boolean; retryAfterSeconds: number; count: number }> {
+  const { windowKey, retryAfterSeconds } = rateLimitBucket(keyId, nowMs);
   try {
-    const { createRedis } = await import("@myronai/queue");
-    const redis = createRedis();
-    const now = Math.floor(Date.now() / 1000);
-    const windowKey = `ratelimit:${keyId}:${now}`;
-    const count = await redis.incr(windowKey);
+    const client =
+      redis ??
+      (await import("@myronai/queue")).getRateLimitRedis();
+    const count = await client.incr(windowKey);
     if (count === 1) {
-      await redis.expire(windowKey, 65); // slightly longer than 1 min for safety
+      await client.expire(windowKey, 120); // self-clean after the fixed window
     }
-    redis.quit().catch(() => {});
-    return count <= limitPerMinute;
+    return { allowed: count <= limitPerMinute, retryAfterSeconds, count };
   } catch {
     // If Valkey is down, allow the request (fail-open for availability)
-    return true;
+    return { allowed: true, retryAfterSeconds: 0, count: 0 };
   }
 }

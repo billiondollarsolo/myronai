@@ -36,9 +36,12 @@ export interface PolicyDecision {
   reason?: string;
 }
 
-export async function evaluatePolicy(ctx: ActionContext): Promise<PolicyDecision> {
-  const policies = await loadPolicies(ctx.org_id, ctx.agent_id);
-
+/**
+ * Pure multi-policy evaluation (agent policies first, then org). Returns on the
+ * first matching rule; only after no rule matches applies the highest-priority
+ * policy's default_effect. Exported for unit tests.
+ */
+export function decideFromPolicies(policies: ApprovalPolicy[], ctx: ActionContext): PolicyDecision {
   for (const policy of policies) {
     for (const rule of policy.rules) {
       if (matchesAll(rule, ctx)) {
@@ -50,15 +53,55 @@ export async function evaluatePolicy(ctx: ActionContext): Promise<PolicyDecision
         };
       }
     }
-    // No rule matched in this policy; fall through to its default
+  }
+  if (policies.length > 0) {
     return {
-      effect: policy.default_effect,
-      matched_policy_id: policy.id,
+      effect: policies[0]!.default_effect,
+      matched_policy_id: policies[0]!.id,
     };
   }
-
-  // No policies at all → default to require_approval for safety
   return { effect: "require_approval", reason: "No active policy; defaulting to require approval" };
+}
+
+export async function evaluatePolicy(ctx: ActionContext): Promise<PolicyDecision> {
+  const policies = await loadPolicies(ctx.org_id, ctx.agent_id);
+  return decideFromPolicies(policies, ctx);
+}
+
+/**
+ * Build the policy {@link ActionContext} from a saved/scheduled draft. Pure —
+ * the caller supplies the org's internal domains. Recipients include BCC (a
+ * dropped-BCC list was a prior approval bypass), so the draft-send and
+ * scheduled-send paths gate on the same policy as a direct send.
+ */
+export function draftActionContext(
+  draft: {
+    agent_id?: string | null;
+    inbox_id: string;
+    org_id: string;
+    to_addresses: string[];
+    cc_addresses?: string[] | null;
+    bcc_addresses?: string[] | null;
+    subject: string;
+    text_body?: string | null;
+    html_body?: string | null;
+  },
+  internalDomains: string[],
+  actionType: ActionContext["action_type"] = "send",
+): ActionContext {
+  const text = draft.text_body ?? "";
+  const html = draft.html_body ?? "";
+  return {
+    agent_id: draft.agent_id ?? null,
+    inbox_id: draft.inbox_id,
+    org_id: draft.org_id,
+    action_type: actionType,
+    recipients: [...draft.to_addresses, ...(draft.cc_addresses ?? []), ...(draft.bcc_addresses ?? [])],
+    subject: draft.subject,
+    has_attachment: false,
+    message_size: Buffer.byteLength(text + html, "utf8"),
+    internal_domains: internalDomains,
+  };
 }
 
 async function loadPolicies(org_id: string, agent_id?: string | null): Promise<ApprovalPolicy[]> {
@@ -133,8 +176,15 @@ function matchesOne(
       return ctx.action_type === "reply_all";
     }
     case "subject_matches": {
-      const re = new RegExp(String(value ?? ""));
-      return op === "neq" ? !re.test(ctx.subject) : re.test(ctx.subject);
+      try {
+        const re = new RegExp(String(value ?? ""));
+        // Cap subject length to bound worst-case ReDoS cost on a single request.
+        const subject = ctx.subject.length > 4096 ? ctx.subject.slice(0, 4096) : ctx.subject;
+        return op === "neq" ? !re.test(subject) : re.test(subject);
+      } catch (e) {
+        console.warn("[policy] subject_matches invalid pattern:", e instanceof Error ? e.message : e);
+        return false;
+      }
     }
     case "message_size_gt": {
       const n = Number(value ?? 0);

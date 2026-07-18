@@ -34,12 +34,19 @@ export class PostmarkProvider implements IOutboundProvider {
       })),
     };
 
+    const reqHeaders: Record<string, string> = {
+      "x-postmark-server-token": this.apiKey,
+      "content-type": "application/json",
+    };
+    // Postmark supports X-Idempotency-Key for safe retries after accept.
+    if (msg.idempotencyKey) {
+      reqHeaders["X-Idempotency-Key"] = msg.idempotencyKey;
+      reqHeaders["Idempotency-Key"] = msg.idempotencyKey;
+    }
+
     const res = await fetch("https://api.postmarkapp.com/email", {
       method: "POST",
-      headers: {
-        "x-postmark-server-token": this.apiKey,
-        "content-type": "application/json",
-      },
+      headers: reqHeaders,
       body: JSON.stringify(body),
     });
 

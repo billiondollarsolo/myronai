@@ -113,6 +113,34 @@
       "when": 1736900000000,
       "tag": "0015_attachment_search_text",
       "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "6",
+      "when": 1737000000000,
+      "tag": "0016_attachment_fts_index",
+      "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "6",
+      "when": 1737100000000,
+      "tag": "0017_ingest_dedup_and_provider_id",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "6",
+      "when": 1737200000000,
+      "tag": "0018_attachment_storage_key_unique",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "6",
+      "when": 1737300000000,
+      "tag": "0019_ingest_side_effects",
+      "breakpoints": true
     }
   ]
 }
